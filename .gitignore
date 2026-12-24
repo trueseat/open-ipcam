@@ -1,0 +1,13 @@
+target/
+/target-*/
+.gradle/
+build/
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+android/app/src/main/jniLibs/
+.idea/
+__pycache__/
+.venv/
