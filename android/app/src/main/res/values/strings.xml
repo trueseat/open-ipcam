@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Open IPCam</string>
+    <string name="intro">Turns this device into a camera for Home Assistant. Set it up once; it then keeps running behind other apps.</string>
+
+    <string name="setup_title">Set up</string>
+    <string name="camera_allow">Allow camera and notifications</string>
+    <string name="camera_allowed">Camera allowed</string>
+    <string name="permission_denied">Android no longer asks. Allow the camera in the app\'s settings.</string>
+    <string name="sound">Stream sound from the microphone</string>
+    <string name="name">Camera name</string>
+    <string name="username">User name</string>
+    <string name="password">Password (made up for you; change it if you like)</string>
+    <string name="battery_explain">Android saves battery by pausing apps it thinks are idle. This camera must be exempt from that.</string>
+    <string name="battery_allow">Allow running all the time</string>
+    <string name="battery_allowed">May run all the time</string>
+    <string name="vendor">More settings from the device maker</string>
+    <string name="vendor_explain">Some makers stop background apps on top of that. If yours has a setting for auto-start or background activity, allow it for this app.</string>
+    <string name="vendor_none">No extra settings found; look for auto-start or background activity in the system settings.</string>
+    <string name="start_on_boot">Start when the device starts</string>
+    <string name="self_reopen">Reopen by itself after a restart</string>
+    <string name="self_reopen_explain">Since version 11, Android gives an app the camera only after the app has been on screen. Without this switch you get a notification after each restart, and one tap on it brings the picture back. With it, the app shows itself for a moment and steps back. For that, Android wants the permission to display over other apps; it is used for nothing else.</string>
+    <string name="more">More options</string>
+    <string name="port">Port (1024 to 65535)</string>
+    <string name="resolution">Picture height</string>
+    <string name="fps">Pictures per second</string>
+    <string name="rotation">Turn the picture</string>
+    <string name="rotation_auto">Automatic</string>
+    <string name="rotation_extra">%1$d° clockwise</string>
+    <string name="onvif">ONVIF (automatic discovery)</string>
+    <string name="record_on_motion">Record while something moves</string>
+    <string name="start">Start camera</string>
+    <string name="save">Save and restart camera</string>
+    <string name="stop">Stop</string>
+    <string name="edit">Change settings</string>
+
+    <string name="problem_name">Enter a camera name.</string>
+    <string name="problem_port">The port must be between 1024 and 65535.</string>
+    <string name="problem_login">Enter a user name without a colon, and a longer password (minimum length: %1$d).</string>
+
+    <string name="status_title">Status</string>
+    <string name="status_stopped">Stopped</string>
+    <string name="status_waiting">Running without picture: Android wants a tap first</string>
+    <string name="status_opening">Opening the camera…</string>
+    <string name="status_busy">Another app is using the camera; waiting</string>
+    <string name="status_blocked">Android blocks the camera; check permission and privacy switch</string>
+    <string name="status_failed">The camera does not respond; trying again</string>
+    <string name="status_server_error">Server problem: %1$s</string>
+    <plurals name="status_viewers">
+        <item quantity="one">Camera ready, %1$d viewer</item>
+        <item quantity="other">Camera ready, %1$d viewers</item>
+    </plurals>
+    <string name="address">Address: %1$s</string>
+    <string name="no_address">No network address. Connect to Wi-Fi.</string>
+    <string name="hint_battery">Battery saving is on for this app, so Android may stop the camera.</string>
+    <string name="hint_notifications">Notifications are off, so you will not hear about problems after a restart.</string>
+    <string name="hint_overlay">“Reopen by itself” still needs the permission to display over other apps.</string>
+    <string name="preview_show">Show preview</string>
+    <string name="preview_hide">Hide preview</string>
+    <string name="preview_description">Live picture of the camera</string>
+
+    <string name="ha_title">Add to Home Assistant</string>
+    <string name="ha_intro">In Home Assistant open Settings → Devices &amp; services → Add integration, and choose one of these. Give this device a fixed address in your router, so that the camera is still found later.</string>
+    <string name="ha_ipwebcam">Search for “Android IP Webcam”: picture, sensors and switches.\n\nHost: %1$s\nPort: %2$d\nUsername: %3$s\nPassword: %4$s</string>
+    <string name="ha_onvif">Search for “ONVIF”: H.264 video and motion events.\n\nHost: %1$s\nPort: %2$d\nUsername: %3$s\nPassword: %4$s</string>
+    <string name="copy">Copy</string>
+    <string name="copied">Copied</string>
+
+    <string name="channel_service">Camera is running</string>
+    <string name="channel_resume">Camera needs a tap</string>
+    <string name="resume_title">Tap to bring the camera back</string>
+    <string name="resume_text">Android gives the camera back only after a tap. Your other app returns right after.</string>
+    <string name="resuming">Starting the camera…</string>
+</resources>
