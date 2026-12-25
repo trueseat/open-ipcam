@@ -56,6 +56,12 @@
                 android:text="@string/preview_show" />
 
             <Button
+                android:id="@+id/switch_camera"
+                style="@style/Button.Quiet"
+                android:text="@string/use_front"
+                android:visibility="gone" />
+
+            <Button
                 android:id="@+id/edit"
                 style="@style/Button.Quiet"
                 android:text="@string/edit" />
@@ -119,7 +125,22 @@
             style="@style/Soft"
             android:text="@string/camera_explain" />
 
-        <Switch
+            <LinearLayout
+                android:id="@+id/lens_group"
+                style="@style/Group"
+                android:visibility="gone">
+
+                <TextView
+                    style="@style/Label"
+                    android:text="@string/lens"
+                    android:labelFor="@+id/lens" />
+
+                <Spinner
+                    android:id="@+id/lens"
+                    style="@style/Choice" />
+            </LinearLayout>
+
+            <Switch
                 android:id="@+id/sound"
                 style="@style/Toggle"
                 android:text="@string/sound" />

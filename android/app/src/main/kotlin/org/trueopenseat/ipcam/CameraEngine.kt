@@ -160,8 +160,9 @@ class CameraEngine(
     /** Null when accepted, else the reason. Called from server threads. */
     fun command(key: String, value: String): String? {
         val on = value == "on"
-        val c = info ?: return "the camera is not available at the moment"
-        when (key) {
+        // Choosing the other camera must also work while the present one does not open.
+        val c = info ?: if (key == "ffc") null else return "the camera is not available at the moment"
+        if (c != null) when (key) {
             "torch" -> if (on && !hasTorch(c)) return "the active camera has no light"
             "focus" -> if (on && !hasFocus(c)) return "the active camera has a fixed focus"
             "zoom" -> {
@@ -173,6 +174,8 @@ class CameraEngine(
             when (key) {
                 "ffc" -> if (front != on) {
                     front = on
+                    // For a change that came from the app rather than from the server.
+                    NativeBridge.setSetting(key, value)
                     resetControls()
                     sizeIndex = 0
                     failures = 0

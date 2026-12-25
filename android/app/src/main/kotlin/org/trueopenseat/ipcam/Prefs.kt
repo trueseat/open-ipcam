@@ -74,6 +74,8 @@ class Prefs(context: Context) {
         if (key in KEPT) p.edit().putString("control_$key", value).apply()
     }
 
+    val frontCamera get() = control("ffc") == "on"
+
     companion object {
         /** Not the torch: a restart must not switch on a light. */
         val KEPT = setOf("ffc", "night_vision", "quality", "motion_detect", "motion_limit")

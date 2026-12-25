@@ -1,5 +1,6 @@
 package org.trueopenseat.ipcam
 
+import android.animation.ObjectAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ActivityNotFoundException
@@ -10,6 +11,10 @@ import android.content.ComponentName
 import android.content.Intent
 import android.graphics.SurfaceTexture
 import android.net.Uri
+import android.hardware.camera2.CameraAccessException
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -38,6 +43,7 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private var editing = false
     private var startAfterGrant = false
+    private var bothCameras = false
 
     private val heights = listOf(1080, 720, 480, 360)
     private val rates = listOf(5, 10, 15, 20, 30)
@@ -67,13 +73,22 @@ class MainActivity : Activity() {
             show()
         }
         v<View>(R.id.edit).setOnClickListener {
-            editing = !editing
-            show()
+            if (editing) {
+                editing = false
+                show()
+            } else {
+                openSettings()
+            }
         }
         v<Switch>(R.id.more).setOnCheckedChangeListener { _, on -> visible(R.id.more_group, on) }
         // onClick rather than onChange: only when the user does it, not on restore.
         v<Switch>(R.id.reopen).setOnClickListener {
             if (v<Switch>(R.id.reopen).isChecked && !SystemSettings.canDrawOverlays(this)) askOverlay()
+        }
+        v<View>(R.id.switch_camera).setOnClickListener {
+            CameraService.chooseCamera(this, !prefs.frontCamera)
+            showLens()
+            show()
         }
         v<View>(R.id.preview_button).setOnClickListener { showPreview(preview == null) }
         v<View>(R.id.copy_ipwebcam).setOnClickListener { copy(R.id.ha_ipwebcam) }
@@ -92,6 +107,7 @@ class MainActivity : Activity() {
         if (prefs.enabled) {
             if (Permissions.camera(this)) CameraService.start(this, visible = true) else editing = true
         }
+        bothCameras = hasBothCameras()
         handler.post(tick)
     }
 
@@ -111,6 +127,31 @@ class MainActivity : Activity() {
 
     // Set-up
 
+    private fun openSettings() {
+        editing = true
+        // Home Assistant may have switched the camera since the form was filled.
+        showLens()
+        show()
+        // Runs after the layout that makes room for the card.
+        v<View>(R.id.setup_card).post {
+            ObjectAnimator.ofInt(v<View>(R.id.scroll), "scrollY", v<View>(R.id.setup_card).top).start()
+        }
+    }
+
+    private fun showLens() = v<Spinner>(R.id.lens).setSelection(if (prefs.frontCamera) 1 else 0)
+
+    private fun hasBothCameras(): Boolean = try {
+        val cameras = getSystemService(CameraManager::class.java)
+        val sides = cameras.cameraIdList.map {
+            cameras.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING)
+        }
+        CameraMetadata.LENS_FACING_FRONT in sides && CameraMetadata.LENS_FACING_BACK in sides
+    } catch (_: CameraAccessException) {
+        false
+    } catch (_: RuntimeException) { // some drivers throw this for a camera that is gone
+        false
+    }
+
     private fun fillForm(s: Settings) {
         v<EditText>(R.id.name).setText(s.name)
         v<EditText>(R.id.username).setText(s.username)
@@ -121,6 +162,7 @@ class MainActivity : Activity() {
         v<Switch>(R.id.reopen).isChecked = s.selfReopen
         v<Switch>(R.id.onvif).isChecked = s.onvif
         v<Switch>(R.id.record).isChecked = s.recordOnMotion
+        choices(R.id.lens, listOf(R.string.lens_back, R.string.lens_front).map(::getString), if (prefs.frontCamera) 1 else 0)
         choices(R.id.resolution, heights.map { "$it" }, heights.indexOf(s.height))
         choices(R.id.fps, rates.map { "$it" }, rates.indexOf(s.fps))
         val names = turns.map { if (it == 0) getString(R.string.rotation_auto) else getString(R.string.rotation_extra, it) }
@@ -164,6 +206,7 @@ class MainActivity : Activity() {
         visible(R.id.problem, problem != null)
         if (problem != null) return
         prefs.save(s)
+        if (bothCameras) prefs.saveControl("ffc", if (v<Spinner>(R.id.lens).selectedItemPosition == 1) "on" else "off")
         if (!Permissions.camera(this) || (s.microphone && !Permissions.microphone(this))) return ask(true)
         startNow()
     }
@@ -246,12 +289,18 @@ class MainActivity : Activity() {
     private fun show() {
         val s = prefs.load()
         val on = prefs.enabled
+        // The start button is part of the form, so a stopped camera needs it on screen.
+        if (!on) editing = true
         visible(R.id.intro, !prefs.setupDone)
         visible(R.id.status_card, prefs.setupDone)
         visible(R.id.ha_card, on)
         visible(R.id.setup_card, editing)
         visible(R.id.stop, on)
         visible(R.id.edit, on)
+        v<Button>(R.id.edit).setText(if (editing) R.string.edit_close else R.string.edit)
+        visible(R.id.switch_camera, on && bothCameras)
+        v<Button>(R.id.switch_camera).setText(if (prefs.frontCamera) R.string.use_back else R.string.use_front)
+        visible(R.id.lens_group, bothCameras)
         val streaming = Live.camera == Live.Camera.STREAMING
         visible(R.id.preview_button, on && streaming)
         v<Button>(R.id.start).setText(if (on) R.string.save else R.string.start)
@@ -338,6 +387,7 @@ class MainActivity : Activity() {
         preview = null
         val engine = Live.engine
         val d = engine?.pictureDim?.turned(engine.currentRotation)
+        previewDim = d
         if (on && d != null) {
             val width = v<View>(R.id.column).width - (64 * resources.displayMetrics.density).toInt()
             val limit = resources.displayMetrics.heightPixels * 6 / 10
@@ -354,10 +404,17 @@ class MainActivity : Activity() {
     /** The engine that draws into the preview. */
     private var previewEngine: CameraEngine? = null
 
-    /** New settings bring a new engine, which knows nothing of the preview. */
+    /** The picture the preview was laid out for. */
+    private var previewDim: Picture.Dim? = null
+
+    /**
+     * New settings bring a new engine, which knows nothing of the preview; the other
+     * camera may have a picture of another shape.
+     */
     private fun reattachPreview() {
         val engine = Live.engine
-        if (preview == null || engine?.pictureDim == null || engine === previewEngine) return
+        val dim = engine?.pictureDim?.turned(engine.currentRotation)
+        if (preview == null || dim == null || (engine === previewEngine && dim == previewDim)) return
         // A new texture, since the old engine may still hold this one.
         showPreview(true)
     }

@@ -18,8 +18,8 @@ android {
         applicationId = "org.trueopenseat.ipcam"
         minSdk = minApi
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.1.2"
+        versionCode = 4
+        versionName = "0.1.3"
     }
 
     // Signing data comes from the environment only; without it the APK is unsigned.
@@ -51,6 +51,7 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    testOptions.unitTests.isIncludeAndroidResources = true
     lint {
         warningsAsErrors = true
         abortOnError = true
@@ -62,6 +63,7 @@ android {
 dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")
+    testImplementation("org.robolectric:robolectric:4.16")
 }
 
 /** Builds libopen_ipcam.so for every ABI with cargo and the NDK's clang as linker. */

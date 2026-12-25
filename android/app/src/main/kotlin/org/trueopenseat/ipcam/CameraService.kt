@@ -348,6 +348,14 @@ class CameraService : Service() {
             }
         }
 
+        /** The user's choice in the app; Home Assistant and the web page then show it too. */
+        fun chooseCamera(c: Context, front: Boolean) {
+            val value = if (front) "on" else "off"
+            // An engine that starts later reads it from here.
+            Prefs(c).saveControl("ffc", value)
+            control.post { Live.engine?.command("ffc", value) }
+        }
+
         fun stop(c: Context) {
             Prefs(c).enabled = false
             CheckJob.cancel(c)

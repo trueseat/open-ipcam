@@ -37,6 +37,12 @@
     <string name="save">Save and restart camera</string>
     <string name="stop">Stop</string>
     <string name="edit">Change settings</string>
+    <string name="edit_close">Hide settings</string>
+    <string name="lens">Camera</string>
+    <string name="lens_back">Back</string>
+    <string name="lens_front">Front (screen side)</string>
+    <string name="use_front">Switch to front camera</string>
+    <string name="use_back">Switch to back camera</string>
 
     <string name="problem_name">Enter a camera name.</string>
     <string name="problem_port">The port must be between 1024 and 65535.</string>
