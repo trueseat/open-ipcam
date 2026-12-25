@@ -3,6 +3,8 @@ use crate::{Command, Device, State, record::Recorder};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::sync::Arc;
 
+const PEER: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
 struct NoDevice;
 impl Device for NoDevice {
     fn command(&self, _: &Command) -> Result<(), String> {
@@ -20,7 +22,15 @@ fn app(password: &str) -> App {
     };
     let (hub, state) = (Arc::new(Hub::new()), Arc::new(State::default()));
     let recorder = Recorder::new(&config, hub.clone(), state.clone());
-    App { config, hub, state, device: Arc::new(NoDevice), recorder, onvif: Onvif::new() }
+    App {
+        config,
+        hub,
+        state,
+        device: Arc::new(NoDevice),
+        recorder,
+        onvif: Onvif::new(),
+        logins: Default::default(),
+    }
 }
 
 fn soap(header: &str, body: &str) -> String {
@@ -32,7 +42,7 @@ fn soap(header: &str, body: &str) -> String {
 }
 
 async fn send(app: &App, path: &str, header: &str, body: &str) -> SoapReply {
-    let r = app.onvif.handle(app, path, "cam.local:8080", false, soap(header, body).as_bytes()).await;
+    let r = app.onvif.handle(app, PEER, path, "cam.local:8080", false, soap(header, body).as_bytes()).await;
     assert!(xml::parse(r.body.as_bytes()).is_some(), "invalid XML: {}", r.body);
     r
 }
@@ -72,7 +82,7 @@ async fn authentication() {
     let text = "<w:Security xmlns:w=\"urn:w\"><w:UsernameToken><w:Username>admin</w:Username>\
                 <w:Password>s3cret</w:Password></w:UsernameToken></w:Security>";
     assert_eq!(send(&app, "/", text, info).await.status, 200);
-    let r = app.onvif.handle(&app, "/", "h", true, soap("", info).as_bytes()).await;
+    let r = app.onvif.handle(&app, PEER, "/", "h", true, soap("", info).as_bytes()).await;
     assert_eq!(r.status, 200);
 }
 
@@ -94,7 +104,7 @@ async fn faults_never_look_like_wrong_passwords() {
         assert!(!r.body.to_lowercase().contains("auth"), "{}", r.body);
     }
     for garbage in [&b""[..], b"<", b"\xff", b"<a/>"] {
-        assert_eq!(app.onvif.handle(&app, "", "", false, garbage).await.status, 400);
+        assert_eq!(app.onvif.handle(&app, PEER, "", "", false, garbage).await.status, 400);
     }
 }
 
@@ -109,7 +119,7 @@ async fn urls_use_the_address_of_the_client() {
         ("[fe80::1]", "rtsp://[fe80::1]:80/h264_aac.sdp"),
         ("a\"><b", "rtsp://0.0.0.0:8080/h264_aac.sdp"),
     ] {
-        let r = app.onvif.handle(&app, "/onvif/media_service", host, false, body.as_bytes()).await;
+        let r = app.onvif.handle(&app, PEER, "/onvif/media_service", host, false, body.as_bytes()).await;
         assert!(r.body.contains(&format!("<tt:Uri>{uri}</tt:Uri>")), "{}", r.body);
     }
 }

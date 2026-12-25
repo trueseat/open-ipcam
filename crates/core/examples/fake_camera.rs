@@ -84,7 +84,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let recorder = Recorder::new(&config, hub.clone(), state.clone());
     let listener = tokio::net::TcpListener::bind((config.bind.as_str(), config.port)).await?;
     println!("listening on {}", listener.local_addr()?);
-    let app = server::App { config, hub, state, device: Arc::new(Fake), recorder, onvif: Onvif::new() };
+    let app = server::App {
+        config,
+        hub,
+        state,
+        device: Arc::new(Fake),
+        recorder,
+        onvif: Onvif::new(),
+        logins: Default::default(),
+    };
     let (_stop, shutdown) = tokio::sync::watch::channel(false);
     server::serve(Arc::new(app), listener, shutdown).await?;
     Ok(())

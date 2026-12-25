@@ -30,6 +30,7 @@ struct Failures {
     paused_until: Option<Instant>,
 }
 
+/// Counts wrong passwords per address, for HTTP, ONVIF and RTSP together.
 #[derive(Default)]
 pub struct Brake(Mutex<HashMap<IpAddr, Failures>>);
 
@@ -39,13 +40,17 @@ impl Brake {
             return Login::Ok;
         }
         let Some(given) = basic(headers) else { return Login::Missing };
-        self.attempt(ip, Instant::now(), || {
-            same(&given, format!("{}:{}", config.username, config.password).as_bytes())
-        })
+        self.attempt(ip, || Some(same(&given, format!("{}:{}", config.username, config.password).as_bytes())))
     }
 
-    /// Runs under the lock, so parallel guesses cannot slip past the count.
-    fn attempt(&self, ip: IpAddr, now: Instant, check: impl FnOnce() -> bool) -> Login {
+    /// `check` says whether the credentials are right; `None` means that none were
+    /// given, which does not count as a guess. It runs under the lock, so parallel
+    /// guesses cannot slip past the count.
+    pub fn attempt(&self, ip: IpAddr, check: impl FnOnce() -> Option<bool>) -> Login {
+        self.attempt_at(ip, Instant::now(), check)
+    }
+
+    fn attempt_at(&self, ip: IpAddr, now: Instant, check: impl FnOnce() -> Option<bool>) -> Login {
         let ip = network(ip);
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(until) = map.get(&ip).and_then(|f| f.paused_until)
@@ -53,9 +58,13 @@ impl Brake {
         {
             return Login::Braked;
         }
-        if check() {
-            map.remove(&ip);
-            return Login::Ok;
+        match check() {
+            Some(true) => {
+                map.remove(&ip);
+                return Login::Ok;
+            }
+            None => return Login::Missing,
+            Some(false) => {}
         }
         if map.len() >= MAX_TRACKED && !map.contains_key(&ip) {
             map.retain(|_, f| now.duration_since(f.last) < FORGET);
@@ -185,22 +194,25 @@ mod tests {
         let brake = Brake::default();
         let ip: IpAddr = "192.0.2.1".parse().unwrap();
         let t = Instant::now();
-        for _ in 0..FREE_FAILURES {
-            assert_eq!(brake.attempt(ip, t, || false), Login::Wrong);
+        for _ in 0..50 {
+            assert_eq!(brake.attempt_at(ip, t, || None), Login::Missing);
         }
-        assert_eq!(brake.attempt(ip, t, || true), Login::Braked);
-        assert_eq!(brake.attempt("192.0.2.2".parse().unwrap(), t, || true), Login::Ok);
+        for _ in 0..FREE_FAILURES {
+            assert_eq!(brake.attempt_at(ip, t, || Some(false)), Login::Wrong);
+        }
+        assert_eq!(brake.attempt_at(ip, t, || Some(true)), Login::Braked);
+        assert_eq!(brake.attempt_at("192.0.2.2".parse().unwrap(), t, || Some(true)), Login::Ok);
         // Requests during the pause do not extend it.
-        assert_eq!(brake.attempt(ip, t + PAUSE / 2, || false), Login::Braked);
-        assert_eq!(brake.attempt(ip, t + PAUSE, || true), Login::Ok);
-        assert_eq!(brake.attempt(ip, t + PAUSE, || false), Login::Wrong);
+        assert_eq!(brake.attempt_at(ip, t + PAUSE / 2, || Some(false)), Login::Braked);
+        assert_eq!(brake.attempt_at(ip, t + PAUSE, || Some(true)), Login::Ok);
+        assert_eq!(brake.attempt_at(ip, t + PAUSE, || Some(false)), Login::Wrong);
     }
 
     #[test]
     fn brake_memory_is_bounded() {
         let brake = Brake::default();
         for i in 0..3000u32 {
-            brake.attempt(IpAddr::V4(i.into()), Instant::now(), || false);
+            brake.attempt_at(IpAddr::V4(i.into()), Instant::now(), || Some(false));
         }
         assert!(brake.0.lock().unwrap().len() <= MAX_TRACKED);
     }

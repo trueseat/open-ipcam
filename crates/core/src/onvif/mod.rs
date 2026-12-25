@@ -9,12 +9,13 @@ mod xml;
 
 pub use discovery::discovery;
 
-use crate::server::App;
+use crate::server::{App, Login};
 use crate::{Config, Hub};
 use events::{Motion, Pulled};
 use roxmltree::{Document, Node};
 use sha1::{Digest, Sha1};
 use std::fmt::Write;
+use std::net::IpAddr;
 use std::time::Duration;
 use xml::{child, child_text, escape, format_time, unix_now};
 
@@ -146,6 +147,13 @@ const NOT_AUTHORIZED: Fault = Fault {
     code: "NotAuthorized",
     detail: None,
     reason: "Not authorized: wrong or missing user name or password",
+};
+/// Must not contain "auth": Home Assistant would ask the user for a new password.
+const BUSY: Fault = Fault {
+    receiver: true,
+    code: "Action",
+    detail: None,
+    reason: "Too many wrong passwords from this address, try again in a few seconds",
 };
 const NOT_IMPLEMENTED: Fault = Fault {
     receiver: true,
@@ -645,12 +653,13 @@ impl Onvif {
     pub async fn handle(
         &self,
         app: &App,
+        peer: IpAddr,
         path: &str,
         host: &str,
         http_authed: bool,
         body: &[u8],
     ) -> SoapReply {
-        let done = match self.prepare(app, path, host, http_authed, body) {
+        let done = match self.prepare(app, peer, path, host, http_authed, body) {
             Err(fault) => Err(fault),
             Ok((header, Outcome::Reply(body))) => Ok((header, body)),
             Ok((header, Outcome::Pull { id, wait, limit })) => self
@@ -669,6 +678,7 @@ impl Onvif {
     fn prepare(
         &self,
         app: &App,
+        peer: IpAddr,
         path: &str,
         host: &str,
         http_authed: bool,
@@ -679,13 +689,20 @@ impl Onvif {
             .and_then(|b| b.children().find(Node::is_element))
             .ok_or(MALFORMED)?;
         let (ns, op) = (args.tag_name().namespace().unwrap_or(""), args.tag_name().name());
-        if app.config.auth_enabled()
-            && !http_authed
-            && !is_public(ns, op)
-            && let Err(reason) = self.auth.check(&app.config, &doc)
-        {
-            tracing::debug!(reason, "ONVIF request refused");
-            return Err(NOT_AUTHORIZED);
+        if app.config.auth_enabled() && !http_authed && !is_public(ns, op) {
+            let login = app.logins.attempt(peer, || match self.auth.check(&app.config, &doc) {
+                Ok(()) => Some(true),
+                Err(reason) => {
+                    tracing::debug!(reason, "ONVIF request refused");
+                    // Old or repeated tokens are no guesses.
+                    (reason == auth::WRONG).then_some(false)
+                }
+            });
+            match login {
+                Login::Ok => {}
+                Login::Braked => return Err(BUSY),
+                Login::Missing | Login::Wrong => return Err(NOT_AUTHORIZED),
+            }
         }
         let authority = authority(host, &app.config);
         let path = path.split('?').next().unwrap_or("");

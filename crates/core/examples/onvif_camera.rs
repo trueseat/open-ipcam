@@ -49,7 +49,8 @@ async fn main() -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind((config.bind.as_str(), config.port)).await?;
     println!("listening on {}", listener.local_addr()?);
     let device = Arc::new(FakeMotion(state.clone()));
-    let app = server::App { config, hub, state, device, recorder, onvif: Onvif::new() };
+    let app =
+        server::App { config, hub, state, device, recorder, onvif: Onvif::new(), logins: Default::default() };
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         // End of input stops it cleanly, which sends the discovery Bye.

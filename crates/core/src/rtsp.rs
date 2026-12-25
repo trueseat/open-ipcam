@@ -4,7 +4,7 @@
 //! the hub and writes both to the client. A client too slow to keep up makes
 //! that task fall behind the hub, which then drops media for this client only.
 //! A connection has at most one session, and the session ends with it.
-use crate::server::App;
+use crate::server::{App, Login};
 use crate::state::Command;
 use bytes::Bytes;
 use media::{Audio, Media, Unit, Video};
@@ -274,7 +274,26 @@ impl Conn {
         if req.method == "OPTIONS" {
             return Reply::new(200).with("Public", METHODS);
         }
-        match self.auth.check(&self.app.config, req) {
+        let mut verdict = auth::Verdict::Wrong;
+        let mut check = || {
+            verdict = self.auth.check(&self.app.config, req);
+            match verdict {
+                auth::Verdict::Granted => Some(true),
+                auth::Verdict::Challenge { .. } => None,
+                auth::Verdict::Wrong => Some(false),
+            }
+        };
+        // Somebody else guessing from the same address must not end a running stream.
+        let login = if self.session.is_some() {
+            check();
+            None
+        } else {
+            Some(self.app.logins.attempt(self.peer.ip(), check))
+        };
+        if login == Some(Login::Braked) {
+            return Reply { close: true, ..Reply::new(503).with("Retry-After", "5") };
+        }
+        match verdict {
             auth::Verdict::Granted => self.last_active = Instant::now(),
             verdict => {
                 let wrong = verdict == auth::Verdict::Wrong;

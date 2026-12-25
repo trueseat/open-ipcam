@@ -2,7 +2,7 @@
 
     pip install pytest-homeassistant-custom-component ha-ffmpeg PyTurboJPEG av numpy \
         onvif-zeep-async onvif_parsers WSDiscovery
-    cargo run --example onvif_camera -- ADDRESS 8080 user password
+    cargo run --example onvif_camera -- ADDRESS 8080 user password   # until its input closes
     CAMERA=ADDRESS,8080,user,password pytest --asyncio-mode=auto tests/ha/test_onvif_integration.py
 
 ADDRESS is the IPv4 address of this machine, as discovery ignores loopback.

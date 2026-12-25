@@ -1,6 +1,7 @@
 //! Fan-out of media to any number of clients, with demand tracking so that a
 //! source only encodes what somebody is watching.
 use crate::media::*;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, watch};
 
@@ -71,6 +72,8 @@ pub struct Hub {
     audio_format: watch::Sender<Option<AudioFormat>>,
     demand: Arc<watch::Sender<Demand>>,
     latest_jpeg: Mutex<Option<Arc<JpegFrame>>>,
+    no_h264: AtomicBool,
+    no_aac: AtomicBool,
 }
 
 impl Default for Hub {
@@ -90,6 +93,8 @@ impl Hub {
             audio_format: watch::channel(None).0,
             demand: Arc::new(watch::channel(Demand::default()).0),
             latest_jpeg: Mutex::new(None),
+            no_h264: AtomicBool::new(false),
+            no_aac: AtomicBool::new(false),
         }
     }
 
@@ -113,6 +118,19 @@ impl Hub {
     /// `None` means the source has no microphone.
     pub fn set_audio_format(&self, f: Option<AudioFormat>) {
         self.audio_format.send_replace(f);
+    }
+
+    /// Tell which encoders the source has (both are assumed at first), so that
+    /// clients get a substitute at once instead of waiting for one that never starts.
+    pub fn set_encoders(&self, h264: bool, aac: bool) {
+        self.no_h264.store(!h264, Relaxed);
+        self.no_aac.store(!aac, Relaxed);
+    }
+    pub fn has_h264(&self) -> bool {
+        !self.no_h264.load(Relaxed)
+    }
+    pub fn has_aac(&self) -> bool {
+        !self.no_aac.load(Relaxed)
     }
 
     fn sub<T: Clone>(&self, tx: &broadcast::Sender<T>, kind: MediaKind) -> Subscription<T> {

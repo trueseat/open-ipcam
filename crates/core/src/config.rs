@@ -14,7 +14,7 @@ pub struct Config {
     pub password: String,
     /// Where recordings go; `None` disables recording.
     pub recordings_dir: Option<PathBuf>,
-    /// Oldest recordings are deleted above this total size.
+    /// Oldest recordings are deleted above this total size; 0 = no limit.
     pub recordings_max_mb: u32,
     /// Record automatically while motion is active.
     pub record_on_motion: bool,

@@ -1,6 +1,7 @@
 //! Listener shared by HTTP, ONVIF and RTSP.
 mod body;
 mod guard;
+pub use guard::{Brake, Login};
 mod http;
 #[cfg(test)]
 mod tests;
@@ -27,6 +28,8 @@ pub struct App {
     pub device: Arc<dyn Device>,
     pub recorder: Arc<Recorder>,
     pub onvif: crate::onvif::Onvif,
+    /// Start with `Default::default()`.
+    pub logins: Brake,
 }
 
 /// Longest first request line looked at to tell RTSP from HTTP.
@@ -68,7 +71,6 @@ impl Default for Limits {
 struct Ctx {
     app: Arc<App>,
     limits: Limits,
-    brake: guard::Brake,
     /// Keeps "tell the device, then store the value" in one piece.
     changes: Mutex<()>,
     shutdown: watch::Receiver<bool>,
@@ -101,13 +103,7 @@ async fn serve_with(
             }
         });
     }
-    let ctx = Arc::new(Ctx {
-        app,
-        limits,
-        brake: guard::Brake::default(),
-        changes: Mutex::new(()),
-        shutdown: shutdown.clone(),
-    });
+    let ctx = Arc::new(Ctx { app, limits, changes: Mutex::new(()), shutdown: shutdown.clone() });
     loop {
         let (stream, peer) = tokio::select! {
             _ = ended(&mut shutdown) => break,

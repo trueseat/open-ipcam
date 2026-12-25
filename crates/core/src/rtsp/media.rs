@@ -143,7 +143,7 @@ impl Media {
 }
 
 async fn open_video(hub: &Hub, h264: bool) -> Result<(Video, String), u16> {
-    if h264 {
+    if h264 && hub.has_h264() {
         let sub = hub.subscribe_h264();
         let mut params = hub.h264_params();
         if let Ok(Ok(p)) = timeout(H264_WAIT, params.wait_for(usable)).await
@@ -162,7 +162,7 @@ async fn open_video(hub: &Hub, h264: bool) -> Result<(Video, String), u16> {
         tracing::info!("no H.264 from this source, trying RTP/JPEG");
     }
     let mut sub = hub.subscribe_jpeg();
-    let deadline = Instant::now() + if h264 { JPEG_WAIT } else { H264_WAIT };
+    let deadline = Instant::now() + if h264 && hub.has_h264() { JPEG_WAIT } else { H264_WAIT };
     let frame = loop {
         match timeout_at(deadline, sub.recv()).await {
             Ok(Ok(f)) => break f,
@@ -189,6 +189,7 @@ async fn open_audio(hub: &Hub, codec: Option<AudioCodec>) -> Option<(Audio, Audi
         let mut sub = hub.subscribe_aac();
         let arrived = async { !matches!(sub.recv().await, Err(RecvError::Closed)) };
         if let Some(config) = aac_config(format)
+            && hub.has_aac()
             && timeout(AAC_WAIT, arrived).await == Ok(true)
         {
             let sdp = format!(

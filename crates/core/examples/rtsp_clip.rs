@@ -37,8 +37,15 @@ async fn main() -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind((config.bind.as_str(), config.port)).await?;
     println!("rtsp://{}/h264_aac.sdp", listener.local_addr()?);
     let recorder = Recorder::new(&config, hub.clone(), state.clone());
-    let app =
-        Arc::new(App { config, hub, state, device: Arc::new(NoControls), recorder, onvif: Onvif::new() });
+    let app = Arc::new(App {
+        config,
+        hub,
+        state,
+        device: Arc::new(NoControls),
+        recorder,
+        onvif: Onvif::new(),
+        logins: Default::default(),
+    });
     let (_running, shutdown) = tokio::sync::watch::channel(false);
     ipcam_core::server::serve(app, listener, shutdown).await
 }

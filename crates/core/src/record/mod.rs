@@ -219,7 +219,7 @@ impl Shared {
     async fn capture(&self, tx: &mpsc::Sender<Msg>) -> Result<(), String> {
         let format = *self.hub.audio_format().borrow();
         let known = self.hub.h264_params().borrow().is_some();
-        if known || !self.no_h264.load(Ordering::Relaxed) {
+        if self.hub.has_h264() && (known || !self.no_h264.load(Ordering::Relaxed)) {
             let mut video = self.hub.subscribe_h264();
             let mut sound = format.map(|_| self.hub.subscribe_aac());
             match tokio::time::timeout(H264_WAIT, video.recv()).await {

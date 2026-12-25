@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 /// Accepted difference between a token's `Created` and the expected time.
 const WINDOW: i64 = 600;
+pub const WRONG: &str = "wrong user name or password";
 const MAX_SEEN: usize = 4096;
 const CLIENT_CLOCK_IDLE: Duration = Duration::from_secs(3600);
 
@@ -56,7 +57,7 @@ impl Auth {
         let given = password.text().unwrap_or("");
         if !password.attribute("Type").is_some_and(|t| t.ends_with("#PasswordDigest")) {
             let ok = same(given.as_bytes(), config.password.as_bytes());
-            return if ok & user_ok { Ok(()) } else { Err("wrong user name or password") };
+            return if ok & user_ok { Ok(()) } else { Err(WRONG) };
         }
 
         let nonce = child_text(token, "Nonce").unwrap_or("");
@@ -72,7 +73,7 @@ impl Auth {
             .finalize();
         let given = STANDARD.decode(given.trim()).unwrap_or_default();
         if !(same(&given, &hash) & user_ok) {
-            return Err("wrong user name or password");
+            return Err(WRONG);
         }
         let created = parse_time(created).ok_or("invalid creation time")?;
         self.fresh(created, hash.into(), unix_now(), Instant::now())

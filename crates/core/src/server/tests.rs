@@ -78,6 +78,7 @@ async fn start(password: &str, limits: Limits, max_clients: usize) -> Server {
         device: device.clone(),
         recorder,
         onvif: crate::onvif::Onvif::new(),
+        logins: Default::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -510,15 +511,10 @@ async fn onvif_needs_no_http_login() {
         device: s.device.clone(),
         recorder: s.app.recorder.clone(),
         onvif: crate::onvif::Onvif::new(),
+        logins: Default::default(),
     });
     // Without discovery, which would need the fixed UDP port.
-    let ctx = Arc::new(Ctx {
-        app,
-        limits: quick(),
-        brake: guard::Brake::default(),
-        changes: Mutex::new(()),
-        shutdown: s.stop.subscribe(),
-    });
+    let ctx = Arc::new(Ctx { app, limits: quick(), changes: Mutex::new(()), shutdown: s.stop.subscribe() });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     s.addr = listener.local_addr().unwrap();
     tokio::spawn(async move {

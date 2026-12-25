@@ -49,7 +49,7 @@ async fn route(ctx: &Arc<Ctx>, req: Request<Incoming>, peer: SocketAddr, local: 
             "This camera has no password, so browsers must open it by IP address or local name.",
         );
     }
-    let login = ctx.brake.login(&app.config, peer.ip(), headers);
+    let login = app.logins.login(&app.config, peer.ip(), headers);
     let path = req.uri().path();
 
     if path.starts_with("/onvif/") {
@@ -74,7 +74,7 @@ async fn route(ctx: &Arc<Ctx>, req: Request<Incoming>, peer: SocketAddr, local: 
             Ok(Err(_)) => return fail(StatusCode::BAD_REQUEST, "incomplete request"),
             Err(_) => return fail(StatusCode::REQUEST_TIMEOUT, "request took too long"),
         };
-        let r = app.onvif.handle(app, &path, &host, login == Login::Ok, &soap).await;
+        let r = app.onvif.handle(app, peer.ip(), &path, &host, login == Login::Ok, &soap).await;
         let status = StatusCode::from_u16(r.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         return reply(status, "application/soap+xml; charset=utf-8", r.body);
     }

@@ -20,10 +20,13 @@ With a user name and password set, every HTTP path and RTSP method except
 | `/startvideo?force=1&tag=x`, `/stopvideo?force=1` | Recording |
 | `/recordings.json`, `/recordings/{name}` | List; download (Range supported) |
 | `POST /recordings/{name}/delete` | Delete |
-| `rtsp://host:port/{jpeg,h264}_{aac,pcm,ulaw,alaw,opus}.sdp` | RTSP |
+| `rtsp://host:port/{jpeg,h264}_{none,aac,pcm,ulaw,alaw,opus}.sdp` | RTSP; a missing codec is replaced (H.264 by JPEG, AAC and Opus by what the camera has) |
 
 Commands answer `200` with the body `Ok`; a rejected command answers `4xx` with
 the reason (never containing "Ok").
 
 ONVIF is served at `POST /onvif/device_service` (and sibling services) on the same
 port, with WS-Discovery on UDP 3702.
+
+The zoom setting is called `zoom`. Ten wrong passwords from one address, over any
+of the three protocols, pause logins from that address for five seconds.
