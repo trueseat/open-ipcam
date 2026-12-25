@@ -60,10 +60,25 @@ android {
     }
 }
 
+/** The Android that ScreenTest runs on (its sdk and Robolectric's version decide which). */
+val simulatedAndroid = configurations.create("simulatedAndroid") { isTransitive = false }
+
 dependencies {
+    simulatedAndroid("org.robolectric:android-all-instrumented:14-robolectric-10818077-i7")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")
     testImplementation("org.robolectric:robolectric:4.16")
+}
+
+// Robolectric would download it during the tests, without retries or a cache.
+val collectAndroid = tasks.register<Sync>("collectSimulatedAndroid") {
+    from(simulatedAndroid)
+    into(layout.buildDirectory.dir("simulated-android"))
+}
+tasks.withType<Test>().configureEach {
+    dependsOn(collectAndroid)
+    systemProperty("robolectric.offline", "true")
+    systemProperty("robolectric.dependency.dir", layout.buildDirectory.dir("simulated-android").get().asFile.path)
 }
 
 /** Builds libopen_ipcam.so for every ABI with cargo and the NDK's clang as linker. */
