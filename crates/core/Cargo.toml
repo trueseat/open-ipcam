@@ -8,8 +8,22 @@ repository.workspace = true
 description = "Camera server core: HTTP, RTSP, motion detection and recording"
 
 [dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+socket2 = "0.6"
+sha1 = "0.10"
+roxmltree = "0.21"
+if-addrs = "0.16"
+base64 = "0.22"
+getrandom = "0.4"
+md-5 = "0.10"
 bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+jpeg-decoder = { version = "0.3", default-features = false }

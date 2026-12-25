@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en" data-auth="{{auth}}" data-onvif="{{onvif}}" data-recordings="{{recordings}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>open-ipcam</title>
+<link rel="icon" href="data:,">
+<style nonce="{{nonce}}">
+:root{--bg:#f3f5f6;--card:#fff;--text:#1a2226;--dim:#5a676e;--line:#d6dde0;--accent:#0b6e69;--on:#fff;--bad:#b3261e}
+@media(prefers-color-scheme:dark){:root{--bg:#111618;--card:#1b2225;--text:#e6ecee;--dim:#9aa8ae;--line:#323d42;--accent:#4fc0b8;--on:#06201e;--bad:#ff8a80}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.45 system-ui,sans-serif}
+header,main{max-width:1200px;margin:auto;padding:12px 16px}
+header{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 16px}
+h1{font-size:1.25rem;margin:0;overflow-wrap:anywhere}
+h2{font-size:1rem;margin:0 0 10px}
+#info{color:var(--dim);font-size:.9rem}
+main{display:grid;gap:16px;padding-top:0}
+@media(min-width:900px){main{grid-template-columns:minmax(0,2fr) minmax(280px,1fr);align-items:start}}
+.col{display:grid;gap:16px;min-width:0}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;min-width:0}
+#view{display:grid;place-items:center;background:#000;border-radius:6px;min-height:180px;overflow:hidden;color:#cfd8dc}
+#view>*{grid-area:1/1}
+#live{max-width:100%;max-height:75vh;display:block}
+.bar{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:center}
+audio{width:100%;margin-top:10px}
+button,.btn,select,input{font:inherit;color:inherit;background:transparent;border:1px solid var(--line);border-radius:7px;padding:8px 12px;min-height:40px}
+button,.btn{cursor:pointer;text-decoration:none;display:inline-block}
+button:hover,.btn:hover{border-color:var(--accent)}
+button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:var(--on)}
+select option{background:var(--card);color:var(--text)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:6px 0;border-top:1px solid var(--line)}
+.row:first-child{border-top:0}
+.row>:first-child{min-width:0;overflow-wrap:anywhere}
+.row input[type=number]{width:7em}
+.row select{max-width:60%}
+input[type=checkbox]{appearance:none;width:46px;height:26px;min-height:26px;padding:0;border-radius:13px;background:var(--line);position:relative;cursor:pointer;flex:none}
+input[type=checkbox]::after{content:"";position:absolute;inset:3px auto auto 3px;width:18px;height:18px;border-radius:50%;background:var(--card);transition:transform .12s}
+input[type=checkbox]:checked{background:var(--accent)}
+input[type=checkbox]:checked::after{transform:translateX(20px)}
+.dim{color:var(--dim);font-size:.9rem}
+.num{font-variant-numeric:tabular-nums}
+.addr{margin-top:10px}
+.addr div{display:flex;gap:8px;align-items:center}
+code{flex:1;min-width:0;overflow-wrap:anywhere;background:var(--bg);border-radius:6px;padding:8px;font-size:.9rem}
+#msg{position:fixed;inset:auto 16px 16px;margin:auto;max-width:480px;background:var(--card);border:1px solid var(--bad);color:var(--bad);border-radius:8px;padding:10px 14px}
+</style>
+</head>
+<body>
+<header><h1 id="name">open-ipcam</h1><span id="info">Connecting…</span></header>
+<main>
+<div class="col">
+<section aria-label="Live view">
+<div id="view"><span id="wait">Waiting for a picture…</span><img id="live" alt="Live camera picture" hidden></div>
+<div class="bar">
+<button id="play" aria-pressed="true">Live</button>
+<a class="btn" id="shot" href="/shot.jpg" download="snapshot.jpg">Save snapshot</a>
+<button id="listen" aria-pressed="false">Sound</button>
+<button id="rec" aria-pressed="false" hidden>Record</button>
+</div>
+<audio id="audio" controls preload="none" hidden></audio>
+</section>
+<section id="recbox" hidden><h2>Recordings</h2><div id="recs"></div></section>
+</div>
+<div class="col">
+<section><h2>Controls</h2><div id="controls"></div></section>
+<section><h2>Sensors</h2><div id="sensors"></div></section>
+<section><h2>Connect</h2><div id="addrs"></div></section>
+</div>
+</main>
+<div id="msg" role="alert" hidden></div>
+<script nonce="{{nonce}}">
+"use strict";
+const $=id=>document.getElementById(id),conf=document.documentElement.dataset;
+// All data goes through textContent or properties, never through HTML.
+function el(tag,props,...kids){const e=Object.assign(document.createElement(tag),props);e.append(...kids);return e}
+let msgTimer;
+function say(text){$("msg").textContent=text;$("msg").hidden=false;clearTimeout(msgTimer);msgTimer=setTimeout(()=>$("msg").hidden=true,6000)}
+async function get(path){const r=await fetch(path);if(!r.ok)throw Error(await r.text());return r.json()}
+async function send(path){
+  try{const r=await fetch(path,{method:"POST"});if(!r.ok)throw Error(await r.text())}
+  catch(e){say(e.message||"The camera does not answer.")}
+  await refresh();
+}
+const words=s=>{s=s.replace(/_/g," ");return s.charAt(0).toUpperCase()+s.slice(1)};
+const LABELS={ffc:"Front camera",ptz:"Pan, tilt, zoom",exposure_lock:"Lock exposure",whitebalance_lock:"Lock white balance",motion_detect:"Motion detection",motion_limit:"Motion threshold",battery_temp:"Battery temperature",motion_active:"Motion active",video_recording:"Recording"};
+const label=k=>Object.hasOwn(LABELS,k)?LABELS[k]:words(k);
+
+// Live view
+const live=$("live");let playing=true,retry;
+function show(on){
+  clearTimeout(retry);
+  if(on&&playing&&!document.hidden){live.src="/video?t="+Date.now()}
+  else{live.removeAttribute("src");live.hidden=true;$("wait").hidden=false;$("wait").textContent=playing?"Waiting for a picture…":"Paused"}
+}
+live.onload=()=>{live.hidden=false;$("wait").hidden=true};
+live.onerror=()=>{if(!live.hasAttribute("src"))return;show(false);retry=setTimeout(()=>show(true),3000)};
+$("play").onclick=()=>{playing=!playing;$("play").ariaPressed=playing;show(playing)};
+// A hidden tab would keep the camera encoding.
+document.addEventListener("visibilitychange",()=>{show(!document.hidden);if(!document.hidden)refresh()});
+
+const audio=$("audio");
+function listen(on){
+  $("listen").ariaPressed=on;audio.hidden=!on;
+  if(on){audio.src="/audio.wav?t="+Date.now();audio.play().catch(()=>{})}
+  else{audio.removeAttribute("src");audio.load()}
+}
+$("listen").onclick=()=>listen(audio.hidden);
+audio.onerror=()=>{if(audio.hasAttribute("src")){listen(false);say("No sound: the camera has no microphone or it is off.")}};
+
+// Controls
+const setting=(k,v)=>send("/settings/"+encodeURIComponent(k)+"?set="+encodeURIComponent(v));
+const made=new Map();
+function control(key,avail){
+  let input;
+  if(avail&&avail.length&&avail.every(v=>v==="on"||v==="off")){
+    input=el("input",{type:"checkbox"});
+    input.onchange=()=>setting(key,input.checked?"on":"off");
+    input.show=v=>input.checked=v==="on";
+  }else if(avail){
+    input=el("select",{},...avail.map(v=>el("option",{value:v,textContent:v})));
+    input.onchange=()=>setting(key,input.value);
+    input.show=v=>input.value=v;
+  }else{
+    input=el("input",{type:"number",step:key==="zoom"?10:1});
+    if(key==="zoom")input.min=100;
+    input.onchange=()=>{if(input.value!=="")setting(key,input.value)};
+    input.show=v=>input.value=v;
+  }
+  input.setAttribute("aria-label",label(key));
+  return {input,row:el("label",{className:"row"},el("span",{textContent:label(key)+(key==="zoom"?" (%)":"")}),input)};
+}
+function controls(st){
+  const keys=Object.keys(st.curvals).filter(k=>k!=="video_recording");
+  const shape=JSON.stringify([keys,st.avail]);
+  if(controls.shape!==shape){
+    controls.shape=shape;made.clear();
+    for(const k of keys)made.set(k,control(k,st.avail[k]));
+    $("controls").replaceChildren(...[...made.values()].map(c=>c.row));
+    if(!keys.length)$("controls").append(el("p",{className:"dim",textContent:"This camera has no adjustable settings."}));
+  }
+  for(const[k,c]of made)if(document.activeElement!==c.input||c.input.type==="checkbox")c.input.show(st.curvals[k]);
+  const rec=st.curvals.video_recording;
+  $("rec").hidden=rec===undefined;$("rec").ariaPressed=rec==="on";$("rec").textContent=rec==="on"?"Stop recording":"Record";
+}
+$("rec").onclick=()=>send($("rec").ariaPressed==="true"?"/stopvideo?force=1":"/startvideo?force=1").then(recordings);
+
+function sensors(s){
+  const rows=Object.entries(s).map(([k,v])=>{
+    const d=v.data[v.data.length-1],n=d[1][0];
+    const t=k==="motion_active"?(n?"Yes":"No"):Math.round(n*100)/100+(v.unit?" "+v.unit:"");
+    return el("div",{className:"row"},el("span",{textContent:label(k)}),el("span",{className:"num",textContent:t}));
+  });
+  $("sensors").replaceChildren(...rows.length?rows:[el("p",{className:"dim",textContent:"No sensors."})]);
+}
+
+// Recordings
+const size=n=>n<1e6?Math.ceil(n/1e3)+" kB":n<1e9?(n/1e6).toFixed(1)+" MB":(n/1e9).toFixed(2)+" GB";
+let recShape;
+async function recordings(){
+  if(!conf.recordings)return;
+  $("recbox").hidden=false;
+  let list;try{list=await get("/recordings.json")}catch{return}
+  const shape=JSON.stringify(list);if(shape===recShape)return;recShape=shape;
+  list.sort((a,b)=>b.modified_unix-a.modified_unix);
+  $("recs").replaceChildren(...list.length?list.map(r=>{
+    const url="/recordings/"+encodeURIComponent(r.name);
+    const del=el("button",{textContent:"Delete"});
+    del.onclick=async()=>{if(confirm("Delete "+r.name+"?")){await send(url+"/delete");recordings()}};
+    return el("div",{className:"row"},
+      el("div",{},el("a",{href:url,textContent:r.name,target:"_blank",rel:"noopener"}),
+        el("div",{className:"dim",textContent:new Date(r.modified_unix*1000).toLocaleString()+", "+size(r.bytes)})),
+      el("div",{className:"bar"},el("a",{className:"btn",href:url,download:r.name,textContent:"Download"}),del));
+  }):[el("p",{className:"dim",textContent:"Nothing recorded yet."})]);
+}
+
+// Addresses
+async function copy(text,btn,code){
+  try{await navigator.clipboard.writeText(text)}
+  catch{ // The clipboard API is missing on plain HTTP pages.
+    const r=document.createRange();r.selectNodeContents(code);
+    const s=getSelection();s.removeAllRanges();s.addRange(r);
+    if(!document.execCommand("copy"))return;
+  }
+  btn.textContent="Copied";setTimeout(()=>btn.textContent="Copy",1500);
+}
+function addresses(){
+  const host=location.hostname,port=location.port||(location.protocol==="https:"?"443":"80"),at=host+":"+port;
+  const add=(title,text,note)=>{
+    const code=el("code",{textContent:text}),btn=el("button",{textContent:"Copy"});
+    btn.setAttribute("aria-label","Copy "+title);btn.onclick=()=>copy(text,btn,code);
+    const box=el("div",{className:"addr"},el("span",{textContent:title}),el("div",{},code,btn));
+    if(note)box.append(el("span",{className:"dim",textContent:note}));
+    $("addrs").append(box);
+  };
+  const login=conf.auth?" Enter the camera's user name and password as well.":"";
+  add("Home Assistant: Android IP Webcam",host,"As the host, with port "+port+"."+login);
+  if(conf.onvif)add("Home Assistant: ONVIF",host,"Usually found by itself. Otherwise enter this host with port "+port+"."+login);
+  add("RTSP, H.264 with AAC sound","rtsp://"+at+"/h264_aac.sdp");
+  add("RTSP, JPEG with PCM sound","rtsp://"+at+"/jpeg_pcm.sdp");
+  add("MJPEG","http://"+at+"/video");
+  add("Snapshot","http://"+at+"/shot.jpg",conf.auth?"Programs that open these addresses need the user name and password.":"No password is set: everyone on this network can watch.");
+}
+
+async function refresh(){
+  try{
+    const[st,se]=await Promise.all([get("/status.json?show_avail=1"),get("/sensors.json")]);
+    $("name").textContent=document.title=st.name;
+    const n=st.video_connections;
+    $("info").textContent=(st.video_size==="0x0"?"":st.video_size.replace("x"," × ")+", ")+n+(n===1?" viewer":" viewers");
+    controls(st);sensors(se);
+  }catch(e){$("info").textContent="Not connected"}
+}
+addresses();show(true);refresh();recordings();
+setInterval(()=>{if(!document.hidden)refresh()},3000);
+setInterval(()=>{if(!document.hidden)recordings()},15000);
+</script>
+</body>
+</html>

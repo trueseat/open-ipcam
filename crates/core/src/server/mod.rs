@@ -1,0 +1,293 @@
+//! Listener shared by HTTP, ONVIF and RTSP.
+mod body;
+mod guard;
+mod http;
+#[cfg(test)]
+mod tests;
+
+use crate::{Config, Device, Hub, State, record::Recorder};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use std::io::{self, IoSlice};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, Sleep, sleep, timeout};
+
+/// Everything a connection handler needs.
+pub struct App {
+    pub config: Config,
+    pub hub: Arc<Hub>,
+    pub state: Arc<State>,
+    pub device: Arc<dyn Device>,
+    pub recorder: Arc<Recorder>,
+    pub onvif: crate::onvif::Onvif,
+}
+
+/// Longest first request line looked at to tell RTSP from HTTP.
+const SNIFF_BYTES: usize = 2048;
+/// Clients over the limit that still get a polite "busy" answer; the rest are dropped.
+const MAX_REJECTING: usize = 8;
+
+#[derive(Clone, Copy)]
+struct Limits {
+    /// Time for a complete request head, which is also how long an idle
+    /// keep-alive connection may stay. Longer than Home Assistant's 10 s poll.
+    head: Duration,
+    /// Time for a request body.
+    body: Duration,
+    /// Longest time a client may accept no data at all.
+    stall: Duration,
+    /// An endless stream ends when its source delivers nothing for this long.
+    source: Duration,
+    /// Wait for a snapshot.
+    shot: Duration,
+    /// Time for running requests to finish at shutdown.
+    grace: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            head: Duration::from_secs(20),
+            body: Duration::from_secs(10),
+            stall: Duration::from_secs(20),
+            source: Duration::from_secs(30),
+            shot: Duration::from_secs(5),
+            grace: Duration::from_secs(2),
+        }
+    }
+}
+
+/// Per-listener state shared by the connections.
+struct Ctx {
+    app: Arc<App>,
+    limits: Limits,
+    brake: guard::Brake,
+    /// Keeps "tell the device, then store the value" in one piece.
+    changes: Mutex<()>,
+    shutdown: watch::Receiver<bool>,
+}
+
+/// Serves until `shutdown` becomes true or its sender is dropped.
+pub async fn serve(
+    app: Arc<App>,
+    listener: TcpListener,
+    shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    serve_with(app, listener, shutdown, Limits::default()).await
+}
+
+async fn serve_with(
+    app: Arc<App>,
+    listener: TcpListener,
+    mut shutdown: watch::Receiver<bool>,
+    limits: Limits,
+) -> io::Result<()> {
+    let slots = Arc::new(Semaphore::new(app.config.max_clients.min(Semaphore::MAX_PERMITS)));
+    let rejecting = Arc::new(Semaphore::new(MAX_REJECTING));
+    // Dropping the set, also when this future is dropped, ends every task in it.
+    let mut tasks = JoinSet::new();
+    if app.config.onvif {
+        let (app, shutdown) = (app.clone(), shutdown.clone());
+        tasks.spawn(async move {
+            if let Err(e) = crate::onvif::discovery(app, shutdown).await {
+                tracing::warn!("ONVIF discovery is not available: {e}");
+            }
+        });
+    }
+    let ctx = Arc::new(Ctx {
+        app,
+        limits,
+        brake: guard::Brake::default(),
+        changes: Mutex::new(()),
+        shutdown: shutdown.clone(),
+    });
+    loop {
+        let (stream, peer) = tokio::select! {
+            _ = ended(&mut shutdown) => break,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
+            r = listener.accept() => match r {
+                Ok(c) => c,
+                Err(e) => {
+                    // Such as "too many open files": may pass, so do not spin or give up.
+                    tracing::warn!("accept failed: {e}");
+                    sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
+        };
+        if let Ok(slot) = slots.clone().try_acquire_owned() {
+            let ctx = ctx.clone();
+            tasks.spawn(async move {
+                let _slot = slot;
+                if let Err(e) = connection(ctx, stream, peer).await {
+                    tracing::debug!(%peer, "connection ended: {e}");
+                }
+            });
+        } else if let Ok(slot) = rejecting.clone().try_acquire_owned() {
+            tasks.spawn(async move {
+                let _slot = slot;
+                let _ = timeout(Duration::from_secs(1), reject(stream)).await;
+            });
+        }
+    }
+    drop(listener);
+    let _ =
+        timeout(limits.grace + Duration::from_secs(1), async { while tasks.join_next().await.is_some() {} })
+            .await;
+    Ok(())
+}
+
+/// Resolves when `shutdown` is true or its sender is gone.
+async fn ended(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|stop| *stop).await;
+}
+
+async fn reject(mut stream: TcpStream) -> io::Result<()> {
+    // Closing with unread input would reset the connection and lose the answer.
+    let mut buf = [0; SNIFF_BYTES];
+    let _ = stream.read(&mut buf).await?;
+    stream
+        .write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Type: text/plain\r\n\
+              Content-Length: 17\r\nConnection: close\r\n\r\ntoo many clients\n",
+        )
+        .await?;
+    stream.shutdown().await
+}
+
+async fn connection(ctx: Arc<Ctx>, stream: TcpStream, peer: SocketAddr) -> io::Result<()> {
+    let mut shutdown = ctx.shutdown.clone();
+    let _ = stream.set_nodelay(true);
+    let rtsp = tokio::select! {
+        _ = ended(&mut shutdown) => return Ok(()),
+        r = timeout(ctx.limits.head, is_rtsp(&stream)) => match r {
+            Ok(r) => r?,
+            Err(_) => return Err(io::ErrorKind::TimedOut.into()),
+        },
+    };
+    if rtsp {
+        return tokio::select! {
+            _ = ended(&mut shutdown) => Ok(()),
+            r = crate::rtsp::handle(ctx.app.clone(), stream, peer) => r,
+        };
+    }
+    let local = stream.local_addr()?;
+    let (head, stall, grace) = (ctx.limits.head, ctx.limits.stall, ctx.limits.grace);
+    let service = hyper::service::service_fn(move |req| {
+        let ctx = ctx.clone();
+        async move { Ok::<_, std::convert::Infallible>(http::handle(&ctx, req, peer, local).await) }
+    });
+    let mut conn = std::pin::pin!(
+        hyper::server::conn::http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(head)
+            .max_buf_size(32 * 1024)
+            .serve_connection(TokioIo::new(StallGuard { stream, stall, timer: None }), service)
+    );
+    let done = tokio::select! {
+        r = conn.as_mut() => r,
+        _ = ended(&mut shutdown) => {
+            conn.as_mut().graceful_shutdown();
+            timeout(grace, conn).await.unwrap_or(Ok(()))
+        }
+    };
+    done.map_err(io::Error::other)
+}
+
+/// Looks at the first request line without consuming it.
+async fn is_rtsp(stream: &TcpStream) -> io::Result<bool> {
+    let mut buf = [0; SNIFF_BYTES];
+    loop {
+        let n = stream.peek(&mut buf).await?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if let Some(rtsp) = sniff(&buf[..n]) {
+            return Ok(rtsp);
+        }
+        if n == buf.len() {
+            return Ok(false);
+        }
+        // peek() returns the same bytes at once, so waiting for more means polling.
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// `None` = more input needed.
+fn sniff(data: &[u8]) -> Option<bool> {
+    if !data[0].is_ascii_uppercase() {
+        return Some(false); // garbage or TLS: let the HTTP parser refuse it
+    }
+    let (line, complete) = match data.iter().position(|b| *b == b'\n') {
+        Some(end) => (data[..end].trim_ascii_end(), true),
+        None => (data, false),
+    };
+    let mut words = line.split(|b| *b == b' ').skip(1);
+    let url = words.next().unwrap_or_default();
+    if url.get(..5).is_some_and(|p| p.eq_ignore_ascii_case(b"rtsp:")) {
+        return Some(true);
+    }
+    complete.then(|| words.next().is_some_and(|v| v.starts_with(b"RTSP/")))
+}
+
+/// Fails writes once the client has taken nothing for `stall`.
+struct StallGuard {
+    stream: TcpStream,
+    stall: Duration,
+    timer: Option<Pin<Box<Sleep>>>,
+}
+
+impl StallGuard {
+    fn watch<T>(&mut self, cx: &mut Context<'_>, r: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if r.is_ready() {
+            self.timer = None;
+            return r;
+        }
+        let stall = self.stall;
+        let timer =
+            self.timer.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(Instant::now() + stall)));
+        ready!(timer.as_mut().poll(cx));
+        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl AsyncRead for StallGuard {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for StallGuard {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let r = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.watch(cx, r)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let r = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.watch(cx, r)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
