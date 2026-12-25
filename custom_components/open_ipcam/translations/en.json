@@ -1,0 +1,92 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add a camera",
+        "description": "The Open IPCam app shows these under \"Add to Home Assistant\". The camera proves with the password that it is the right one, before the password is sent.",
+        "data": {
+          "host": "Host",
+          "port": "Port",
+          "username": "Username",
+          "password": "Password"
+        }
+      },
+      "reconfigure": {
+        "title": "Change {name}",
+        "data": {
+          "host": "Host",
+          "port": "Port",
+          "username": "Username",
+          "password": "Password"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Log in to {name} again",
+        "description": "The camera no longer accepts the saved login.",
+        "data": {
+          "username": "Username",
+          "password": "Password"
+        }
+      },
+      "certificate_changed": {
+        "title": "{name} shows another certificate",
+        "description": "Home Assistant has stopped talking to it. This is expected after the app was reinstalled or its data deleted. If you did neither, someone may be trying to get between Home Assistant and the camera.\n\nEnter the login that the app shows now. It is sent only if the camera first proves that it knows it.",
+        "data": {
+          "username": "Username",
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "No camera answers at this address.",
+      "not_encrypted": "This camera does not offer encryption. It needs Open IPCam 0.2.0 or later; on a PC, tls_dir must be set.",
+      "no_password": "This camera has no password. Set one there first; without it, the camera cannot prove that it is the right one.",
+      "not_proven": "The camera does not know this username and password. Check both. If they are right, someone may be between Home Assistant and the camera."
+    },
+    "abort": {
+      "already_configured": "This camera is already set up.",
+      "reauth_successful": "The camera works again.",
+      "reconfigure_successful": "The camera was changed.",
+      "another_camera": "This is another camera. Add it as a new one instead."
+    }
+  },
+  "entity": {
+    "switch": {
+      "ffc": {
+        "name": "Front camera"
+      },
+      "torch": {
+        "name": "Torch"
+      },
+      "night_vision": {
+        "name": "Night vision"
+      },
+      "motion_detect": {
+        "name": "Motion detection"
+      },
+      "focus": {
+        "name": "Focus"
+      },
+      "video_recording": {
+        "name": "Recording"
+      }
+    },
+    "sensor": {
+      "battery_temp": {
+        "name": "Battery temperature"
+      },
+      "battery_voltage": {
+        "name": "Battery voltage"
+      },
+      "light": {
+        "name": "Light"
+      },
+      "motion": {
+        "name": "Motion level"
+      },
+      "sound": {
+        "name": "Sound level"
+      }
+    }
+  }
+}

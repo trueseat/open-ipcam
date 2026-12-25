@@ -18,7 +18,12 @@ cloud, no Google Play services.
 
 ## Home Assistant
 
-Add the **ONVIF** integration, which usually finds the camera by itself; otherwise
+The **Open IPCam** integration is the secure way: everything is encrypted, and Home
+Assistant checks that it talks to your camera and to nobody in between. Install it with
+HACS: add `https://github.com/trueseat/open-ipcam` as a custom repository of the type
+*Integration*. See [docs/home-assistant.md](docs/home-assistant.md).
+
+Without installing anything, add the **ONVIF** integration, which usually finds the camera by itself; otherwise
 enter its address, port 8080, user name and password. The **Android IP Webcam**
 integration works too and adds switches such as torch and night vision.
 
@@ -26,8 +31,10 @@ The device's clock must be right for ONVIF: switch on automatic date and time.
 
 ## Security
 
-Keep a password set and do not open the port to the internet. Pictures and, with the
-Android IP Webcam integration, the password travel unencrypted within your network.
+Keep a password set and do not open the port to the internet. With the Open IPCam
+integration and *Encrypted connections only*, nothing travels unencrypted. With ONVIF and
+Android IP Webcam, the pictures do, and with the latter the password too. Router builds
+have no encryption.
 
 ## How it is built
 

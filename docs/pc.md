@@ -116,3 +116,11 @@ otherwise enter address, port 8080, user and password.
 - Zoom and autofocus appear if the camera has them (Linux only).
 - When the camera is unplugged, the server stays up and tries again at least every
   10 seconds.
+
+## Encryption
+
+A configuration made by 0.2.0 or later has `tls_dir` set, so the camera also answers
+encrypted connections. For an older one, add a line such as
+`tls_dir = "/var/lib/open-ipcam/tls"` above `[camera]`. The log shows the fingerprint of the
+certificate at each start. See [home-assistant.md](home-assistant.md) for the integration
+that checks it, and for `tls_only`.

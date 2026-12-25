@@ -22,6 +22,25 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
 
+  # The integration in custom_components, which HACS installs from this repository.
+  home-assistant:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.14" }
+      - run: rustup toolchain install 1.97.0 --profile minimal && rustup default 1.97.0
+      - run: cargo build --locked -p open-ipcam
+      - run: |
+          pip install pytest-homeassistant-custom-component PyTurboJPEG av numpy ha-ffmpeg
+          # The versions that Home Assistant itself uses.
+          pip install -c "$(python -c 'import homeassistant, pathlib; print(pathlib.Path(homeassistant.__file__).parent / "package_constraints.txt")')" habluetooth PyTurboJPEG av numpy ha-ffmpeg
+      - run: pytest -q --asyncio-mode=auto tests/ha/test_open_ipcam.py
+      - uses: home-assistant/actions/hassfest@master
+      - uses: hacs/action@main
+        # Needed only for HACS's own list, not for a custom repository.
+        with: { category: integration, ignore: "brands description topics" }
+
   android:
     runs-on: ubuntu-latest
     steps:

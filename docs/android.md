@@ -14,7 +14,8 @@ Android 8.0 (API 26) or later, no Google Play services.
    after a few months in which nobody opened the app, even though it was running.
 5. Tap *Start camera*, then open your dashboard app again.
 
-The app then shows what to enter in Home Assistant.
+The app then shows what to enter in Home Assistant. For an encrypted connection see
+[home-assistant.md](home-assistant.md).
 
 ## After a restart
 

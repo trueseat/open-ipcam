@@ -8,6 +8,7 @@ import android.view.View
 import android.widget.Button
 import android.widget.ScrollView
 import android.widget.Spinner
+import android.widget.Switch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -116,8 +117,10 @@ class ScreenTest {
         val others = listOf(R.id.ha_ipwebcam, R.id.copy_ipwebcam, R.id.ha_onvif, R.id.copy_onvif)
         assertTrue((others + R.id.ha_own).all { a.shown(it) })
         a.click(R.id.edit)
-        a.click(R.id.more)
-        a.click(R.id.tls_only)
+        // A switch reports no click, as it has no click listener.
+        for (id in listOf(R.id.more, R.id.tls_only)) a.findViewById<Switch>(id).isChecked = true
+        settle()
+        assertTrue(a.shown(R.id.tls_only))
         assertFalse(a.findViewById<View>(R.id.onvif).isEnabled)
         a.click(R.id.start)
         assertTrue(prefs.load().tlsOnly)

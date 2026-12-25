@@ -334,6 +334,7 @@ fn status(app: &App, show_avail: bool) -> serde_json::Value {
         "video_connections": demand.video(),
         "audio_connections": demand.audio(),
         "video_size": format!("{w}x{h}"),
+        "h264": app.hub.has_h264(),
         "curvals": app.state.values(),
     });
     if show_avail {

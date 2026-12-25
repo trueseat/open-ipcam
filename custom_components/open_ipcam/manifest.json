@@ -1,0 +1,13 @@
+{
+  "domain": "open_ipcam",
+  "name": "Open IPCam",
+  "codeowners": ["@trueseat"],
+  "config_flow": true,
+  "dependencies": ["stream"],
+  "documentation": "https://github.com/trueseat/open-ipcam/blob/HEAD/docs/home-assistant.md",
+  "integration_type": "device",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/trueseat/open-ipcam/issues",
+  "requirements": [],
+  "version": "0.2.0"
+}
