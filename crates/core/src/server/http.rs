@@ -1,6 +1,7 @@
 //! The HTTP paths of `docs/protocol.md`.
 use super::body::{self, AudioSource, Body};
 use super::guard::{self, Login};
+use super::slots::CURRENT;
 use super::{App, Ctx};
 use crate::Command;
 use http_body_util::{BodyExt, Limited};
@@ -30,6 +31,12 @@ pub async fn handle(
     let (method, path) = (req.method().clone(), req.uri().path().to_owned());
     let mut r = route(ctx, req, peer, local).await;
     tracing::debug!(%peer, %method, path, status = r.status().as_u16(), "http");
+    // Asking again and again without a password must not keep a connection. ONVIF
+    // clients rightly start with a question that needs none; that one succeeds.
+    let trusted = CURRENT.try_with(|s| s.trusted()).unwrap_or(true);
+    if !trusted && !r.status().is_success() {
+        set(&mut r, header::CONNECTION, "close");
+    }
     set(&mut r, header::CACHE_CONTROL, "no-store");
     set(&mut r, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     r
@@ -43,10 +50,10 @@ async fn route(ctx: &Arc<Ctx>, req: Request<Incoming>, peer: SocketAddr, local: 
         Some(_) => return fail(StatusCode::BAD_REQUEST, "bad Host header"),
         None => local.to_string(),
     };
-    if guard::rebinding(&app.config, headers, &host) {
+    if guard::rebinding(&app.config, &host) {
         return fail(
             StatusCode::FORBIDDEN,
-            "This camera has no password, so browsers must open it by IP address or local name.",
+            "This camera has no password, so it answers only to its IP address, local names and allowed_hosts.",
         );
     }
     let login = app.logins.login(&app.config, peer.ip(), headers);

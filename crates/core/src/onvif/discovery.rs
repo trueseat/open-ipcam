@@ -21,7 +21,7 @@ const NETWORK_NS: &str = "http://www.onvif.org/ver10/network/wsdl";
 const ANONYMOUS: &str = "http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous";
 /// Tablets join and leave Wi-Fi at any time.
 const RESCAN: Duration = Duration::from_secs(15);
-const MAX_REPLIES_PER_SECOND: u32 = 10;
+const MAX_REQUESTS_PER_SECOND: u32 = 10;
 
 /// Answers WS-Discovery probes on UDP 3702 until shutdown. The caller logs the error;
 /// everything but discovery works without the port.
@@ -70,11 +70,8 @@ pub async fn discovery(app: Arc<App>, mut shutdown: watch::Receiver<bool>) -> io
                 let IpAddr::V4(peer_ip) = peer.ip() else { continue };
                 // Answering neighbours only, so it is no use for reflecting traffic.
                 let Some(local) = local_address(&interfaces, peer_ip) else { continue };
-                let Some(reply) = target.answer(buf.get(..len).unwrap_or_default(), local, messages.wrapping_add(1))
-                else {
-                    continue;
-                };
-                if budget.take(Instant::now()) {
+                let packet = buf.get(..len).unwrap_or_default();
+                if let Some(reply) = target.respond(&mut budget, Instant::now(), packet, local, messages.wrapping_add(1)) {
                     messages = messages.wrapping_add(1);
                     if let Err(e) = socket.send_to(reply.as_bytes(), peer).await {
                         tracing::debug!("discovery reply to {peer}: {e}");
@@ -147,14 +144,14 @@ fn local_address(interfaces: &Interfaces, peer: Ipv4Addr) -> Option<Ipv4Addr> {
         .map(|(ip, _)| *ip)
 }
 
-/// Limits replies to a steady rate with a burst of two seconds' worth.
+/// Limits requests to a steady rate with a burst of two seconds' worth.
 struct Budget {
     millis: u32,
     last: Instant,
 }
 
 impl Budget {
-    const COST: u32 = 1000 / MAX_REPLIES_PER_SECOND;
+    const COST: u32 = 1000 / MAX_REQUESTS_PER_SECOND;
 
     fn new(now: Instant) -> Self {
         Self { millis: 2000, last: now }
@@ -227,6 +224,23 @@ impl Target {
     fn bye(&self, number: u32) -> String {
         let body = format!("<d:Bye>{}</d:Bye>", self.reference());
         self.message("Bye", "urn:schemas-xmlsoap-org:ws:2005:04:discovery", None, number, &body)
+    }
+
+    /// Limits the rate before parsing, so that a flood costs next to nothing.
+    fn respond(
+        &self,
+        budget: &mut Budget,
+        now: Instant,
+        packet: &[u8],
+        local: Ipv4Addr,
+        number: u32,
+    ) -> Option<String> {
+        // Hellos and the like are not for us and must not use up the budget.
+        let relevant = |word: &[u8]| packet.windows(word.len()).any(|w| w == word);
+        if !(relevant(b"Probe") || relevant(b"Resolve")) || !budget.take(now) {
+            return None;
+        }
+        self.answer(packet, local, number)
     }
 
     /// `None` for anything but a Probe or Resolve that is meant for this camera.
@@ -353,6 +367,24 @@ mod tests {
     }
 
     #[test]
+    fn floods_are_limited_before_parsing() {
+        let (t, ip, now) = (target(), Ipv4Addr::new(192, 168, 1, 5), Instant::now());
+        let probe = request("<d:Probe/>");
+        let mut budget = Budget::new(now);
+        // Announcements of other devices are common and cost nothing.
+        for _ in 0..100 {
+            assert!(t.respond(&mut budget, now, request("<d:Hello/>").as_bytes(), ip, 1).is_none());
+        }
+        assert!(t.respond(&mut budget, now, probe.as_bytes(), ip, 1).is_some());
+        for _ in 0..100 {
+            assert!(t.respond(&mut budget, now, b"<Probe", ip, 1).is_none());
+        }
+        assert!(t.respond(&mut budget, now, probe.as_bytes(), ip, 1).is_none(), "parsed without limit");
+        let later = now + Duration::from_secs(1);
+        assert!(t.respond(&mut budget, later, probe.as_bytes(), ip, 1).is_some());
+    }
+
+    #[test]
     fn neighbours_only() {
         let v4 = |s: &str| s.parse::<Ipv4Addr>().unwrap();
         let i: Interfaces =
@@ -366,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn replies_are_limited() {
+    fn requests_are_limited() {
         let t = Instant::now();
         let mut b = Budget::new(t);
         assert_eq!((0..100).filter(|_| b.take(t)).count(), 20);

@@ -16,13 +16,19 @@ import java.nio.ByteOrder
  * Takes camera frames as a texture and draws them, turned upright and scaled, to any
  * number of surfaces: the H.264 encoder and the preview. Encoders can thus come and go
  * without interrupting the camera. Everything runs on its own thread.
+ *
+ * After any error the whole OpenGL state is thrown away. [onLost] reports it if it
+ * happens between calls; a new input then builds everything again.
  */
-class GlPipe {
+class GlPipe(private val onLost: (RuntimeException) -> Unit) {
     private class Output(val surface: EGLSurface, val dim: Picture.Dim, val intervalNs: Long) {
         var lastNs = Long.MIN_VALUE
     }
 
-    private val handler = SafeHandler.onNewThread("ipcam-gl")
+    private val handler = SafeHandler.onNewThread("ipcam-gl") {
+        cleanUp()
+        onLost(it)
+    }
     private var display = EGL14.EGL_NO_DISPLAY
     private var context = EGL14.EGL_NO_CONTEXT
     private var config: EGLConfig? = null
@@ -40,58 +46,104 @@ class GlPipe {
     @Volatile
     var rotation = 0
 
-    /** A fresh surface for the camera; the previous one becomes invalid. */
-    fun newInput(dim: Picture.Dim): Surface {
+    /**
+     * A fresh surface for the camera; the previous one becomes invalid. Null when
+     * graphics do not work or do not answer; give up this object then.
+     */
+    fun newInput(dim: Picture.Dim): Surface? {
         var result: Surface? = null
-        handler.runAndWait(5000) {
-            if (display == EGL14.EGL_NO_DISPLAY) setUp()
-            makeCurrent(idle)
-            releaseInput()
-            val st = SurfaceTexture(texture)
-            st.setDefaultBufferSize(dim.width, dim.height)
-            st.setOnFrameAvailableListener({ if (it === input) draw(it) }, handler)
-            input = st
-            result = Surface(st).also { inputSurface = it }
-        }
-        return checkNotNull(result) { "graphics not available" }
-    }
-
-    fun addOutput(key: String, target: Surface, dim: Picture.Dim, fps: Int): Boolean {
-        var ok = false
-        handler.runAndWait {
-            if (display == EGL14.EGL_NO_DISPLAY) setUp()
-            drop(key)
-            val s = EGL14.eglCreateWindowSurface(display, config, target, intArrayOf(EGL14.EGL_NONE), 0)
-            if (s != null && s != EGL14.EGL_NO_SURFACE) {
-                // A little early is fine: frame times jitter.
-                outputs[key] = Output(s, dim, 1_000_000_000L / fps * 8 / 10)
-                ok = true
-            } else {
-                Log.w(TAG, "no EGL surface for $key: ${EGL14.eglGetError()}")
+        val answered = handler.runAndWait(5000) {
+            try {
+                if (display == EGL14.EGL_NO_DISPLAY) setUp()
+                makeCurrent(idle)
+                releaseInput()
+                val st = SurfaceTexture(texture)
+                input = st
+                st.setDefaultBufferSize(dim.width, dim.height)
+                // Uses only our looper, not our handler.
+                st.setOnFrameAvailableListener({ handler.guard { if (it === input) draw(it) } }, handler)
+                result = Surface(st).also { inputSurface = it }
+            } catch (e: RuntimeException) {
+                Log.e(TAG, "graphics not available", e)
+                cleanUp()
             }
         }
+        return if (answered) result else null
+    }
+
+    fun addEncoder(target: Surface, dim: Picture.Dim, fps: Int): Boolean {
+        var ok = false
+        handler.runAndWait { ok = display != EGL14.EGL_NO_DISPLAY && add(ENCODER, target, dim, fps) }
         return ok
     }
 
-    /** After this returns the target surface is no longer used. */
-    fun removeOutput(key: String) {
-        handler.runAndWait { drop(key) }
+    /** After this returns the encoder's surface is no longer used. */
+    fun removeEncoder() {
+        handler.runAndWait { drop(ENCODER) }
+    }
+
+    /** Does not wait: this comes from the main thread. */
+    fun setPreview(texture: SurfaceTexture, dim: Picture.Dim) {
+        handler.post {
+            if (display == EGL14.EGL_NO_DISPLAY) return@post
+            val s = Surface(texture)
+            if (add(PREVIEW, s, dim, 30)) {
+                // A window nobody looks at must not block the encoder on this thread.
+                val o = outputs.getValue(PREVIEW)
+                EGL14.eglMakeCurrent(display, o.surface, o.surface, context)
+                EGL14.eglSwapInterval(display, 0)
+                makeCurrent(idle)
+            }
+            s.release()
+        }
+    }
+
+    /** Runs [then] once the preview's texture is no longer used. */
+    fun removePreview(then: () -> Unit) {
+        val posted = handler.post {
+            try {
+                drop(PREVIEW)
+            } finally {
+                then()
+            }
+        }
+        if (!posted) then()
+    }
+
+    private fun add(key: String, target: Surface, dim: Picture.Dim, fps: Int): Boolean {
+        drop(key)
+        val s = EGL14.eglCreateWindowSurface(display, config, target, intArrayOf(EGL14.EGL_NONE), 0)
+        if (s == null || s == EGL14.EGL_NO_SURFACE) {
+            Log.w(TAG, "no EGL surface for $key: ${EGL14.eglGetError()}")
+            return false
+        }
+        // A little early is fine: frame times jitter.
+        outputs[key] = Output(s, dim, 1_000_000_000L / fps * 8 / 10)
+        return true
     }
 
     fun release() {
-        handler.post {
-            outputs.keys.toList().forEach(::drop)
-            if (display != EGL14.EGL_NO_DISPLAY) {
-                releaseInput()
-                EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-                EGL14.eglDestroySurface(display, idle)
-                EGL14.eglDestroyContext(display, context)
-                EGL14.eglReleaseThread()
-                // The display is shared with the rest of the process and stays.
-                display = EGL14.EGL_NO_DISPLAY
-            }
-        }
+        handler.post { cleanUp() }
         handler.looper.quitSafely()
+    }
+
+    /** Works in any state, also halfway through [setUp]. */
+    private fun cleanUp() {
+        val d = display
+        if (d != EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglMakeCurrent(d, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            for (o in outputs.values) EGL14.eglDestroySurface(d, o.surface)
+            if (idle != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(d, idle)
+            // Takes texture and program with it.
+            if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(d, context)
+            EGL14.eglReleaseThread()
+            // The display itself is shared with the rest of the process and stays.
+        }
+        outputs.clear()
+        display = EGL14.EGL_NO_DISPLAY
+        idle = EGL14.EGL_NO_SURFACE
+        context = EGL14.EGL_NO_CONTEXT
+        runCatching { releaseInput() }
     }
 
     private fun releaseInput() {
@@ -103,7 +155,8 @@ class GlPipe {
 
     private fun drop(key: String) {
         val o = outputs.remove(key) ?: return
-        makeCurrent(idle)
+        // Destroying the current surface would only be delayed.
+        EGL14.eglMakeCurrent(display, idle, idle, context)
         EGL14.eglDestroySurface(display, o.surface)
     }
 
@@ -115,7 +168,8 @@ class GlPipe {
         st.getTransformMatrix(matrix)
         texCoords.clear()
         texCoords.put(Picture.textureCorners(matrix, rotation)).position(0)
-        for ((key, o) in outputs.toMap()) {
+        // The encoder comes before the preview.
+        for ((key, o) in outputs.toSortedMap()) {
             // Also passes when the clock jumped back.
             if (o.lastNs != Long.MIN_VALUE && ns - o.lastNs in 0 until o.intervalNs) continue
             o.lastNs = ns
@@ -150,6 +204,7 @@ class GlPipe {
         val d = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         val version = IntArray(2)
         check(EGL14.eglInitialize(d, version, 0, version, 1)) { "eglInitialize" }
+        display = d // from here on cleanUp() has something to do
         val want = intArrayOf(
             EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8,
             EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
@@ -166,7 +221,6 @@ class GlPipe {
         check(context != EGL14.EGL_NO_CONTEXT) { "eglCreateContext" }
         val one = intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE)
         idle = EGL14.eglCreatePbufferSurface(d, config, one, 0)
-        display = d
         makeCurrent(idle)
         program = GLES20.glCreateProgram()
         for ((type, source) in listOf(GLES20.GL_VERTEX_SHADER to VERTEX, GLES20.GL_FRAGMENT_SHADER to FRAGMENT)) {
@@ -194,6 +248,8 @@ class GlPipe {
     }
 
     private companion object {
+        const val ENCODER = "encoder"
+        const val PREVIEW = "preview"
         const val VERTEX = """
             attribute vec2 pos;
             attribute vec2 tex;

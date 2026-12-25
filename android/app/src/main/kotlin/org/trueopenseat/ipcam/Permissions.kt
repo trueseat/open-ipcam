@@ -16,6 +16,12 @@ object Permissions {
     fun unrestrictedBattery(c: Context) =
         c.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(c.packageName)
 
+    /**
+     * Android takes the permissions of apps that nobody opens for months, and from 12 on
+     * stops their jobs too. A running service does not count as use.
+     */
+    fun mayBePaused(c: Context) = Build.VERSION.SDK_INT >= 30 && !c.packageManager.isAutoRevokeWhitelisted
+
     /** Permissions still to ask for. */
     fun missing(c: Context, sound: Boolean): Array<String> = buildList {
         if (!camera(c)) add(Manifest.permission.CAMERA)

@@ -1,16 +1,27 @@
 //! Names, listing, clean-up and crash recovery in the recordings directory.
 //!
+//! Names look like `ipcam_20260101T000000Z-000042_tag.mp4`. The number counts up
+//! and decides which file is oldest, because the clock of a router or an old
+//! tablet may start in 1970. Files of earlier versions have no number (or a
+//! short one, `-2`) and count as older than all others.
+//!
 //! Only files this module named itself are ever listed, served or deleted, so
 //! pointing the recorder at a directory with other videos is safe.
 use super::{Recording, avi, mp4};
-use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::cmp::Reverse;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PREFIX: &str = "ipcam_";
 /// Unfinished files are called `.<final name>.part`.
 const PART: &str = ".part";
+const LOCK: &str = ".ipcam.lock";
+/// Digits of the sequence number, which keeps it apart from a short `-2`.
+const SEQUENCE_DIGITS: usize = 6;
+/// Old recordings that one write may delete when the disk is full.
+const MAKE_ROOM: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Container {
@@ -65,6 +76,48 @@ pub fn clean_tag(tag: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
+/// Sequence number of one of our names; 0 for names without one.
+fn sequence(name: &str) -> u64 {
+    let Some(rest) = name.get(PREFIX.len() + 16..).and_then(|r| r.strip_prefix('-')) else { return 0 };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    // Longer ones are not from here, and counting on from them could overflow.
+    if (SEQUENCE_DIGITS..=15).contains(&digits) { rest[..digits].parse().unwrap_or(0) } else { 0 }
+}
+
+fn next_sequence(dir: &Path) -> io::Result<u64> {
+    let mut last = 0;
+    for e in fs::read_dir(dir)?.flatten() {
+        let path = e.path();
+        let name = part_name(&path).or_else(|| path.file_name()?.to_str().filter(|n| is_ours(n)));
+        last = last.max(name.map_or(0, sequence));
+    }
+    Ok(last + 1)
+}
+
+/// Keeps other processes from recording into the same directory.
+pub struct DirLock {
+    _file: Option<File>,
+}
+
+impl DirLock {
+    /// `WouldBlock` if somebody else has the directory.
+    pub fn take(dir: &Path) -> io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        let file = OpenOptions::new().write(true).create(true).truncate(false).open(dir.join(LOCK))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: Some(file) }),
+            Err(TryLockError::WouldBlock) => {
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "another open-ipcam is recording there"))
+            }
+            // Some systems and network drives have no locks; recording matters more.
+            Err(TryLockError::Error(e)) => {
+                tracing::debug!("recordings directory is not locked: {e}");
+                Ok(Self { _file: None })
+            }
+        }
+    }
+}
+
 /// UTC as `YYYYMMDDTHHMMSSZ`, so that names sort by time.
 fn stamp(t: SystemTime) -> String {
     let secs = t.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs();
@@ -84,32 +137,70 @@ fn stamp(t: SystemTime) -> String {
 
 /// A recording being written.
 pub struct Part {
-    pub file: File,
+    file: File,
     path: PathBuf,
     name: String,
     container: Container,
 }
 
+fn disk_full(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)
+}
+
+/// Runs `f` until it does not fail for lack of space, deleting the oldest
+/// recording each time. Others may have filled the disk below our own limit.
+fn with_room<T>(dir: &Path, mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..MAKE_ROOM {
+        match f() {
+            Err(e) if disk_full(&e) => {
+                let Some(oldest) = list(dir).pop() else { return Err(e) };
+                fs::remove_file(dir.join(&oldest.name))?;
+                tracing::warn!("the disk is full, deleted old recording {}", oldest.name);
+            }
+            r => return r,
+        }
+    }
+    f()
+}
+
 pub fn create(dir: &Path, tag: Option<&str>, container: Container) -> io::Result<Part> {
     fs::create_dir_all(dir)?;
-    let mut base = format!("{PREFIX}{}", stamp(SystemTime::now()));
-    if let Some(t) = tag {
-        base = format!("{base}_{t}");
-    }
-    for n in 1..1000 {
-        let suffix = if n == 1 { String::new() } else { format!("-{n}") };
-        let name = format!("{base}{suffix}.{}", container.ext());
+    let stamp = stamp(SystemTime::now());
+    let tag = tag.map(|t| format!("_{t}")).unwrap_or_default();
+    let first = next_sequence(dir)?;
+    for n in first..first + 100 {
+        let name = format!("{PREFIX}{stamp}-{n:0SEQUENCE_DIGITS$}{tag}.{}", container.ext());
         if dir.join(&name).exists() {
             continue;
         }
         let path = dir.join(format!(".{name}{PART}"));
-        match OpenOptions::new().read(true).write(true).create_new(true).open(&path) {
+        match with_room(dir, || OpenOptions::new().read(true).write(true).create_new(true).open(&path)) {
             Ok(file) => return Ok(Part { file, path, name, container }),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
     }
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free file name"))
+}
+
+impl Write for Part {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write(buf)
+    }
+    /// Makes room on a full disk. Writes everything or, as far as possible, nothing.
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        let start = self.file.stream_position()?;
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        let file = &mut self.file;
+        with_room(dir, || {
+            file.write_all(buf).inspect_err(|_| {
+                let _ = file.set_len(start).and_then(|()| file.seek(SeekFrom::Start(start)));
+            })
+        })
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
 }
 
 impl Part {
@@ -153,7 +244,7 @@ pub fn recover(path: PathBuf) {
     }
 }
 
-/// Finished recordings, newest first.
+/// Finished recordings, newest first: by number, then by time for old names.
 pub fn list(dir: &Path) -> Vec<Recording> {
     let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
     let mut all: Vec<Recording> = entries
@@ -165,7 +256,7 @@ pub fn list(dir: &Path) -> Vec<Recording> {
             Some(Recording { name, bytes: meta.len(), modified_unix: modified.unwrap_or_default().as_secs() })
         })
         .collect();
-    all.sort_by(|a, b| (b.modified_unix, &b.name).cmp(&(a.modified_unix, &a.name)));
+    all.sort_by_cached_key(|r| Reverse((sequence(&r.name), r.modified_unix, r.name.clone())));
     all
 }
 
@@ -179,12 +270,16 @@ pub fn find(dir: &Path, name: &str) -> Option<PathBuf> {
 }
 
 /// Deletes the oldest recordings until they and `current` more bytes fit in `max`.
-pub fn prune(dir: &Path, max: u64, current: u64) {
+/// The one just finished, `keep`, stays even if it alone is too large.
+pub fn prune(dir: &Path, max: u64, current: u64, keep: Option<&str>) {
     let mut all = list(dir);
     let mut total = all.iter().map(|r| r.bytes).fold(current, u64::saturating_add);
     while total > max
         && let Some(r) = all.pop()
     {
+        if keep == Some(r.name.as_str()) {
+            continue;
+        }
         match fs::remove_file(dir.join(&r.name)) {
             Ok(()) => {
                 tracing::info!("deleted old recording {}", r.name);
@@ -227,6 +322,15 @@ mod tests {
             "ipcam_20260101T000000Z_\0.mp4",
         ] {
             assert!(!is_ours(bad), "{bad}");
+        }
+        for (name, n) in [
+            ("ipcam_20260101T000000Z-000042_a.mp4", 42),
+            ("ipcam_20260101T000000Z-1000000.avi", 1_000_000),
+            ("ipcam_20260101T000000Z-2.mp4", 0),
+            ("ipcam_20260101T000000Z_000042.mp4", 0),
+            ("ipcam_20260101T000000Z-99999999999999999999.mp4", 0),
+        ] {
+            assert!(is_ours(name) && sequence(name) == n, "{name}");
         }
         assert_eq!(clean_tag("../../etc/passwd").as_deref(), Some("etc_passwd"));
         assert_eq!(clean_tag("Tür 1").as_deref(), Some("T_r_1"));

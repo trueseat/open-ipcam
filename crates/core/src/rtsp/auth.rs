@@ -13,11 +13,21 @@ const NONCE_LIFE: Duration = Duration::from_secs(300);
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
     Granted,
-    /// No credentials yet, or an expired nonce: not a failed guess.
+    /// No credentials yet, or the right ones with an expired nonce (`stale`):
+    /// not a failed guess.
     Challenge {
         stale: bool,
     },
+    /// A guess, to be counted.
     Wrong,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nonce {
+    Fresh,
+    Expired,
+    /// Not issued by this process to this address.
+    Foreign,
 }
 
 /// Authentication state of one connection.
@@ -62,6 +72,17 @@ impl Auth {
         let params = parse_params(rest);
         let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()).unwrap_or("");
         let (nonce, uri, qop) = (get("nonce"), get("uri"), get("qop"));
+        let kind = match &self.accepted {
+            Some(a) if a == nonce => Nonce::Fresh,
+            _ => nonce_kind(nonce, self.peer, clock()),
+        };
+        // Not even looked at, right or wrong: any difference in the answer, or in
+        // what gets counted, would tell a guesser about the password. A client
+        // that remembers a nonce from before a restart spends one failure, which
+        // its next request with the new nonce clears.
+        if kind == Nonce::Foreign {
+            return Verdict::Wrong;
+        }
         let Some(want) = expected_response(
             &config.username,
             &config.password,
@@ -79,14 +100,11 @@ impl Auth {
             & (get("realm") == REALM)
             & same_stream
             & (algorithm.is_empty() || algorithm.eq_ignore_ascii_case("md5"));
-        if self.accepted.as_deref() == Some(nonce) {
-            return if ok { Verdict::Granted } else { Verdict::Wrong };
-        }
-        if !nonce_valid(nonce, self.peer, clock()) {
-            return Verdict::Challenge { stale: ok };
-        }
         if !ok {
             return Verdict::Wrong;
+        }
+        if kind == Nonce::Expired {
+            return Verdict::Challenge { stale: true };
         }
         self.accepted = Some(nonce.to_string());
         Verdict::Granted
@@ -121,10 +139,11 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && std::hint::black_box(a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y))) == 0
 }
 
-/// Seconds since the first use; unaffected by wall clock changes.
+/// Seconds that only move forward, whatever happens to the wall clock. Starts
+/// late enough for an expired nonce to have a time.
 fn clock() -> u32 {
     static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_secs() as u32
+    (2 * NONCE_LIFE + START.get_or_init(Instant::now).elapsed()).as_secs() as u32
 }
 
 /// Nonces carry their time and a keyed hash, so nothing is stored for clients
@@ -140,12 +159,13 @@ fn make_nonce(peer: IpAddr, now: u32) -> String {
     format!("{now:08x}{}", hex(&h.finalize()))
 }
 
-fn nonce_valid(nonce: &str, peer: IpAddr, now: u32) -> bool {
-    let Some(at) = nonce.get(..8).and_then(|t| u32::from_str_radix(t, 16).ok()) else {
-        return false;
-    };
-    same(make_nonce(peer, at).as_bytes(), nonce.as_bytes())
-        && now.checked_sub(at).is_some_and(|age| age as u64 <= NONCE_LIFE.as_secs())
+fn nonce_kind(nonce: &str, peer: IpAddr, now: u32) -> Nonce {
+    let at = nonce.get(..8).and_then(|t| u32::from_str_radix(t, 16).ok());
+    match at.filter(|at| same(make_nonce(peer, *at).as_bytes(), nonce.as_bytes())) {
+        Some(at) if now.saturating_sub(at) as u64 <= NONCE_LIFE.as_secs() => Nonce::Fresh,
+        Some(_) => Nonce::Expired,
+        None => Nonce::Foreign,
+    }
 }
 
 /// `key=value, key="quoted \" value"` with keys in lower case.
@@ -245,21 +265,33 @@ mod tests {
                 Verdict::Wrong
             );
         }
-        // Not a nonce of ours, or issued to someone else.
+    }
+
+    #[test]
+    fn invalid_nonces_are_no_password_oracle() {
+        let c = config();
+        let verdict = |n: &str, pass| Auth::new(PEER).check(&c, &request(&digest(n, pass, URI, false)));
+        // Not a nonce of ours, or issued to someone else: always the same answer.
         let other = make_nonce("192.0.2.9".parse().unwrap(), clock());
         for n in ["", "00000000", "zz\u{e9}zzzzzz", &other] {
-            assert_eq!(
-                Auth::new(PEER).check(&c, &request(&digest(n, "s3cret", URI, false))),
-                Verdict::Challenge { stale: true }
-            );
+            assert_eq!(verdict(n, "s3cret"), Verdict::Wrong);
+            assert_eq!(verdict(n, "nope"), Verdict::Wrong);
         }
+        let expired = make_nonce(PEER, clock() - 301);
+        assert_eq!(verdict(&expired, "s3cret"), Verdict::Challenge { stale: true });
+        assert_eq!(verdict(&expired, "nope"), Verdict::Wrong);
     }
 
     #[test]
     fn nonces_expire() {
         let n = make_nonce(PEER, 1000);
-        assert!(nonce_valid(&n, PEER, 1000) && nonce_valid(&n, PEER, 1300));
-        assert!(!nonce_valid(&n, PEER, 1301) && !nonce_valid(&n, PEER, 999));
+        assert_eq!(
+            [1000, 1300, 1301].map(|t| nonce_kind(&n, PEER, t)),
+            [Nonce::Fresh, Nonce::Fresh, Nonce::Expired]
+        );
+        // The time is covered by the keyed hash.
+        let forged = format!("{:08x}{}", 1200, &n[8..]);
+        assert_eq!(nonce_kind(&forged, PEER, 1301), Nonce::Foreign);
     }
 
     #[test]
@@ -268,5 +300,128 @@ mod tests {
         let p: Vec<_> = p.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         assert_eq!(p, [("username", "a\"b,c"), ("x", "1"), ("y", "open")]);
         assert!(parse_params("=,=,\"").len() <= 2);
+    }
+
+    mod over_tcp {
+        use super::*;
+        use crate::{Command, Device, Hub, State, onvif::Onvif, record::Recorder, server};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::sync::watch;
+
+        const LOCAL: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+        struct NoControls;
+        impl Device for NoControls {
+            fn command(&self, _: &Command) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        async fn serve() -> (std::net::SocketAddr, watch::Sender<bool>) {
+            let (config, hub, state) = (config(), Arc::new(Hub::new()), Arc::new(State::default()));
+            let recorder = Recorder::new(&config, hub.clone(), state.clone());
+            let app = server::App {
+                config,
+                hub,
+                state,
+                device: Arc::new(NoControls),
+                recorder,
+                onvif: Onvif::new(),
+                logins: Default::default(),
+            };
+            let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (running, shutdown) = watch::channel(false);
+            tokio::spawn(server::serve(Arc::new(app), listener, shutdown));
+            (addr, running)
+        }
+
+        /// Signs for a stream that does not exist: 404 means signed in.
+        async fn describe(c: &mut TcpStream, nonce: &str, pass: &str) -> String {
+            let uri = "rtsp://h/nope.sdp";
+            let auth = digest(nonce, pass, uri, false);
+            let req = format!("DESCRIBE {uri} RTSP/1.0\r\nCSeq: 1\r\nAuthorization: {auth}\r\n\r\n");
+            c.write_all(req.as_bytes()).await.unwrap();
+            let mut reply = Vec::new();
+            while !reply.ends_with(b"\r\n\r\n") {
+                reply.push(c.read_u8().await.unwrap());
+            }
+            String::from_utf8(reply).unwrap()
+        }
+
+        fn status(reply: &str) -> &str {
+            reply.split(' ').nth(1).unwrap()
+        }
+
+        fn nonce(reply: &str) -> &str {
+            reply.split("nonce=\"").nth(1).unwrap().split('"').next().unwrap()
+        }
+
+        /// Guesses until the brake answers; returns the number of guesses checked.
+        async fn guesses(nonce: String) -> usize {
+            let (addr, _running) = serve().await;
+            let mut done = 0;
+            while done < 40 {
+                let mut c = TcpStream::connect(addr).await.unwrap();
+                for _ in 0..5 {
+                    let r = describe(&mut c, &nonce, "nope").await;
+                    if status(&r) == "503" {
+                        // Now even the right password has to wait.
+                        let mut c = TcpStream::connect(addr).await.unwrap();
+                        let fresh = make_nonce(LOCAL, clock());
+                        assert_eq!(status(&describe(&mut c, &fresh, "s3cret").await), "503");
+                        return done;
+                    }
+                    assert!(status(&r) == "401" && !r.contains("stale"), "{r}");
+                    done += 1;
+                }
+            }
+            done
+        }
+
+        #[tokio::test]
+        async fn brake_stops_guessing_with_a_foreign_nonce() {
+            assert_eq!(guesses("made up".into()).await, 10);
+        }
+
+        #[tokio::test]
+        async fn brake_stops_guessing_with_an_expired_nonce() {
+            assert_eq!(guesses(make_nonce(LOCAL, clock() - 301)).await, 10);
+        }
+
+        #[tokio::test]
+        async fn brake_stops_guessing_with_a_valid_nonce() {
+            assert_eq!(guesses(make_nonce(LOCAL, clock())).await, 10);
+        }
+
+        #[tokio::test]
+        async fn foreign_nonce_reveals_nothing_and_does_not_lock_out() {
+            let (addr, _running) = serve().await;
+            // More rounds than the brake allows failures: a client that remembers
+            // a nonce from before a restart gets in with the next request.
+            for _ in 0..12 {
+                let mut c = TcpStream::connect(addr).await.unwrap();
+                let right = describe(&mut c, "from before the restart", "s3cret").await;
+                assert_eq!(status(&right), "401");
+                let wrong = describe(&mut c, "from before the restart", "nope").await;
+                assert_eq!(right.replace(nonce(&right), ""), wrong.replace(nonce(&wrong), ""));
+                assert_eq!(status(&describe(&mut c, nonce(&wrong), "s3cret").await), "404");
+            }
+        }
+
+        #[tokio::test]
+        async fn expired_nonce_is_renewed_without_being_counted() {
+            let (addr, _running) = serve().await;
+            let expired = make_nonce(LOCAL, clock() - 301);
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            let mut last = String::new();
+            for _ in 0..12 {
+                last = describe(&mut c, &expired, "s3cret").await;
+                assert!(status(&last) == "401" && last.contains("stale=true"));
+            }
+            assert_eq!(status(&describe(&mut c, nonce(&last), "s3cret").await), "404");
+        }
     }
 }

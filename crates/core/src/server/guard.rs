@@ -19,10 +19,14 @@ pub enum Login {
 }
 
 const FREE_FAILURES: u32 = 10;
+/// For all addresses of an IPv6 /64 together, since one host can use any of them.
+const FREE_NET_FAILURES: u32 = 30;
 /// Short, because Home Assistant may share the address with whoever is guessing.
 const PAUSE: Duration = Duration::from_secs(5);
 const FORGET: Duration = Duration::from_secs(60);
 const MAX_TRACKED: usize = 1024;
+const KNOWN_FOR: Duration = Duration::from_secs(24 * 3600);
+const MAX_KNOWN: usize = 64;
 
 struct Failures {
     count: u32,
@@ -30,42 +34,16 @@ struct Failures {
     paused_until: Option<Instant>,
 }
 
-/// Counts wrong passwords per address, for HTTP, ONVIF and RTSP together.
 #[derive(Default)]
-pub struct Brake(Mutex<HashMap<IpAddr, Failures>>);
+struct Counter(HashMap<IpAddr, Failures>);
 
-impl Brake {
-    pub fn login(&self, config: &Config, ip: IpAddr, headers: &HeaderMap) -> Login {
-        if !config.auth_enabled() {
-            return Login::Ok;
-        }
-        let Some(given) = basic(headers) else { return Login::Missing };
-        self.attempt(ip, || Some(same(&given, format!("{}:{}", config.username, config.password).as_bytes())))
+impl Counter {
+    fn paused(&self, ip: IpAddr, now: Instant) -> bool {
+        self.0.get(&ip).and_then(|f| f.paused_until).is_some_and(|until| now < until)
     }
 
-    /// `check` says whether the credentials are right; `None` means that none were
-    /// given, which does not count as a guess. It runs under the lock, so parallel
-    /// guesses cannot slip past the count.
-    pub fn attempt(&self, ip: IpAddr, check: impl FnOnce() -> Option<bool>) -> Login {
-        self.attempt_at(ip, Instant::now(), check)
-    }
-
-    fn attempt_at(&self, ip: IpAddr, now: Instant, check: impl FnOnce() -> Option<bool>) -> Login {
-        let ip = network(ip);
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(until) = map.get(&ip).and_then(|f| f.paused_until)
-            && now < until
-        {
-            return Login::Braked;
-        }
-        match check() {
-            Some(true) => {
-                map.remove(&ip);
-                return Login::Ok;
-            }
-            None => return Login::Missing,
-            Some(false) => {}
-        }
+    fn fail(&mut self, ip: IpAddr, now: Instant, free: u32) {
+        let map = &mut self.0;
         if map.len() >= MAX_TRACKED && !map.contains_key(&ip) {
             map.retain(|_, f| now.duration_since(f.last) < FORGET);
             if map.len() >= MAX_TRACKED
@@ -81,17 +59,86 @@ impl Brake {
         f.count += 1;
         f.last = now;
         f.paused_until = None;
-        if f.count >= FREE_FAILURES {
-            f.count = FREE_FAILURES / 2;
+        if f.count >= free {
+            f.count = free / 2;
             f.paused_until = Some(now + PAUSE);
             tracing::warn!(%ip, "too many wrong passwords, pausing logins from this address");
         }
-        Login::Wrong
     }
 }
 
-/// One IPv6 host owns a whole /64.
-fn network(ip: IpAddr) -> IpAddr {
+#[derive(Default)]
+struct Logins {
+    hosts: Counter,
+    /// IPv6 networks.
+    nets: Counter,
+    /// Addresses that have logged in, and when last. The pause of a whole network
+    /// does not apply to them, so a neighbour cannot lock out Home Assistant. Only
+    /// a right password adds an entry, so guessing cannot push one out.
+    known: HashMap<IpAddr, Instant>,
+}
+
+/// Counts wrong passwords per address, for HTTP, ONVIF and RTSP together.
+#[derive(Default)]
+pub struct Brake(Mutex<Logins>);
+
+impl Brake {
+    pub fn login(&self, config: &Config, ip: IpAddr, headers: &HeaderMap) -> Login {
+        if !config.auth_enabled() {
+            return Login::Ok;
+        }
+        let Some(given) = basic(headers) else { return Login::Missing };
+        self.attempt(ip, || Some(same(&given, format!("{}:{}", config.username, config.password).as_bytes())))
+    }
+
+    /// `check` says whether the credentials are right; `None` means that none were
+    /// given, which does not count as a guess. It runs under the lock, so parallel
+    /// guesses cannot slip past the count.
+    ///
+    /// Success also marks the connection that the calling task serves as logged in,
+    /// see [`super::slots`].
+    pub fn attempt(&self, ip: IpAddr, check: impl FnOnce() -> Option<bool>) -> Login {
+        let login = self.attempt_at(ip, Instant::now(), check);
+        if login == Login::Ok {
+            super::slots::logged_in();
+        }
+        login
+    }
+
+    fn attempt_at(&self, ip: IpAddr, now: Instant, check: impl FnOnce() -> Option<bool>) -> Login {
+        let ip = ip.to_canonical();
+        let Logins { hosts, nets, known } = &mut *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let stranger = known.get(&ip).is_none_or(|t| now.duration_since(*t) >= KNOWN_FOR);
+        let net = (ip.is_ipv6() && stranger).then(|| network(ip));
+        if hosts.paused(ip, now) || net.is_some_and(|n| nets.paused(n, now)) {
+            return Login::Braked;
+        }
+        match check() {
+            Some(true) => {
+                hosts.0.remove(&ip);
+                if known.len() >= MAX_KNOWN
+                    && !known.contains_key(&ip)
+                    && let Some(oldest) = known.iter().min_by_key(|(_, t)| **t).map(|(ip, _)| *ip)
+                {
+                    known.remove(&oldest);
+                }
+                known.insert(ip, now);
+                Login::Ok
+            }
+            None => Login::Missing,
+            Some(false) => {
+                hosts.fail(ip, now, FREE_FAILURES);
+                if let Some(net) = net {
+                    nets.fail(net, now, FREE_NET_FAILURES);
+                }
+                Login::Wrong
+            }
+        }
+    }
+}
+
+/// An IPv4 address or an IPv6 /64, all of which may belong to one host.
+pub fn network(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(a) => {
             let s = a.segments();
@@ -157,17 +204,26 @@ pub fn same_origin(headers: &HeaderMap, host: &str, needs_proof: bool) -> bool {
 }
 
 /// DNS rebinding: a foreign site points its own name at the camera, which makes it
-/// "same origin". Browsers send no password to such a name, so only an open camera
-/// is at risk; there, browsers must use an address no outsider can control.
-pub fn rebinding(config: &Config, headers: &HeaderMap, host: &str) -> bool {
-    !config.auth_enabled() && looks_like_browser(headers) && !is_local_name(host)
+/// "same origin", so it can read everything and set any header. Browsers send no
+/// password to such a name, so only an open camera is at risk; that one answers only
+/// to names no outsider can control. No header can tell who is a browser here.
+pub fn rebinding(config: &Config, host: &str) -> bool {
+    !config.auth_enabled() && !is_local_name(host) && {
+        let name = host_name(host);
+        !config.allowed_hosts.iter().any(|a| a.trim_end_matches('.').eq_ignore_ascii_case(name))
+    }
+}
+
+/// Without port and final dot.
+fn host_name(host: &str) -> &str {
+    host.rsplit_once(':').map_or(host, |(n, _)| n).trim_end_matches('.')
 }
 
 fn is_local_name(host: &str) -> bool {
-    if host.starts_with('[') {
-        return true;
+    if let Some(v6) = host.strip_prefix('[') {
+        return v6.split(']').next().is_some_and(|a| a.parse::<Ipv6Addr>().is_ok());
     }
-    let name = host.rsplit_once(':').map_or(host, |(n, _)| n).trim_end_matches('.').to_ascii_lowercase();
+    let name = host_name(host).to_ascii_lowercase();
     !name.contains('.')
         || name.parse::<std::net::Ipv4Addr>().is_ok()
         || [".local", ".lan", ".home", ".internal", ".localdomain", ".home.arpa", ".localhost", ".fritz.box"]
@@ -209,12 +265,33 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_neighbours() {
+        let ip = |host: u32| IpAddr::V6((0x2001_0db8_u128 << 96 | u128::from(host)).into());
+        let (hub, newcomer) = (ip(1), ip(2));
+        let brake = Brake::default();
+        let t = Instant::now();
+        // One neighbour guessing pauses only itself.
+        for _ in 0..FREE_FAILURES {
+            assert_eq!(brake.attempt_at(ip(3), t, || Some(false)), Login::Wrong);
+        }
+        assert_eq!(brake.attempt_at(ip(3), t, || Some(true)), Login::Braked);
+        assert_eq!(brake.attempt_at(hub, t, || Some(true)), Login::Ok);
+        // A new address for every guess does not help for long ...
+        let guesses = (100..1100).filter(|i| brake.attempt_at(ip(*i), t, || Some(false)) == Login::Wrong);
+        assert!(guesses.count() < 40);
+        assert_eq!(brake.attempt_at(newcomer, t, || Some(true)), Login::Braked);
+        // ... and does not touch an address that has logged in before.
+        assert_eq!(brake.attempt_at(hub, t, || Some(true)), Login::Ok);
+        assert_eq!(brake.attempt_at(newcomer, t + PAUSE, || Some(true)), Login::Ok);
+    }
+
+    #[test]
     fn brake_memory_is_bounded() {
         let brake = Brake::default();
         for i in 0..3000u32 {
             brake.attempt_at(IpAddr::V4(i.into()), Instant::now(), || Some(false));
         }
-        assert!(brake.0.lock().unwrap().len() <= MAX_TRACKED);
+        assert!(brake.0.lock().unwrap().hosts.0.len() <= MAX_TRACKED);
     }
 
     #[test]
@@ -246,7 +323,7 @@ mod tests {
         for n in ["10.0.0.5:8080", "[::1]:80", "camera", "cam.local:8080", "cam.fritz.box.", "localhost:1"] {
             assert!(is_local_name(n), "{n}");
         }
-        for n in ["evil.example:8080", "10.0.0.5.evil.example", "local.evil.com"] {
+        for n in ["evil.example:8080", "10.0.0.5.evil.example", "local.evil.com", "[evil.example]"] {
             assert!(!is_local_name(n), "{n}");
         }
     }

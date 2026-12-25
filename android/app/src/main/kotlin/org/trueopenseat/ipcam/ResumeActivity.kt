@@ -6,7 +6,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
 
 /**
  * Visible for a moment only: a service started from a visible activity may use the
@@ -29,11 +28,7 @@ class ResumeActivity : Activity() {
             return
         }
         deadline = SystemClock.elapsedRealtime() + 8000
-        try {
-            CameraService.start(this, visible = true)
-        } catch (e: IllegalStateException) {
-            Log.w(TAG, "service start refused", e)
-        }
+        CameraService.start(this, visible = true)
         handler.post(check)
     }
 
@@ -44,7 +39,10 @@ class ResumeActivity : Activity() {
 
     private val check = object : Runnable {
         override fun run() {
-            val done = Live.service == Live.Service.RUNNING && Live.camera == Live.Camera.STREAMING
+            // Once the service has the camera's permission it needs us no more; waiting for
+            // the picture only makes sure that it was no false alarm.
+            val undecided = Live.camera == Live.Camera.OPENING || Live.camera == Live.Camera.CLOSED
+            val done = Live.service == Live.Service.RUNNING && !undecided
             if (done || SystemClock.elapsedRealtime() > deadline) finish() else handler.postDelayed(this, 200)
         }
     }

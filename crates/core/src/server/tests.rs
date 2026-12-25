@@ -47,19 +47,19 @@ fn quick() -> Limits {
 }
 
 async fn start(password: &str, limits: Limits, max_clients: usize) -> Server {
+    let username = if password.is_empty() { "" } else { "admin" };
+    let config =
+        Config { username: username.into(), password: password.into(), max_clients, ..Config::default() };
+    start_with(config, limits).await
+}
+
+async fn start_with(config: Config, limits: Limits) -> Server {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("ipcam-server-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let config = Config {
-        name: "Test <cam>".into(),
-        username: if password.is_empty() { String::new() } else { "admin".into() },
-        password: password.into(),
-        recordings_dir: Some(dir.clone()),
-        max_clients,
-        onvif: false,
-        ..Config::default()
-    };
+    let config =
+        Config { name: "Test <cam>".into(), recordings_dir: Some(dir.clone()), onvif: false, ..config };
     let hub = Arc::new(Hub::new());
     let state = Arc::new(State::default());
     for key in ["torch", "focus", "ffc", "night_vision", "motion_detect"] {
@@ -264,22 +264,126 @@ async fn other_sites_cannot_control_the_camera() {
         assert_eq!(s.status(line, &format!("{AUTH}{extra}")).await, want, "{line} {extra}");
     }
     assert_eq!(s.device.0.lock().unwrap().len(), 2);
+}
 
-    // An open camera must not be readable through a foreign name either.
-    let s = start("", quick(), 32).await;
-    for (host, agent, want) in [
-        ("evil.example:8080", "Mozilla/5.0", 403),
-        ("evil.example:8080", "HomeAssistant/2026", 200),
-        ("10.1.2.3:8080", "Mozilla/5.0", 200),
-        ("a<b>", "curl", 400),
-    ] {
-        let req = format!(
-            "GET /status.json HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {agent}\r\nConnection: close\r\n\r\n"
-        );
+/// After DNS rebinding a foreign page is "same origin" and may set any header.
+#[tokio::test]
+async fn open_camera_answers_only_to_local_names() {
+    let mut s = start("", quick(), 32).await;
+    let ask = async |s: &Server, line: &str, host: &str, agent: &str| {
+        let req =
+            format!("{line} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {agent}\r\nConnection: close\r\n\r\n");
         let mut c = s.open(req.as_bytes()).await;
         let mut all = Vec::new();
         c.read_to_end(&mut all).await.unwrap();
-        assert_eq!(split(&all).0, want, "{host} {agent}");
+        split(&all).0
+    };
+    for line in ["GET /status.json", "GET /enabletorch", "GET /shot.jpg", "POST /onvif/device_service"] {
+        for agent in ["x", "HomeAssistant/2026", "Mozilla/5.0"] {
+            assert_eq!(ask(&s, line, "evil.example:8080", agent).await, 403, "{line} {agent}");
+        }
+    }
+    assert!(s.device.0.lock().unwrap().is_empty());
+    for host in ["10.1.2.3:8080", "[fe80::1]:8080", "cam.local:8080", "camera:8080", "camera", "Cam.Lan"] {
+        assert_eq!(ask(&s, "GET /status.json", host, "HomeAssistant/2026").await, 200, "{host}");
+        assert_eq!(ask(&s, "GET /enabletorch", host, "HomeAssistant/2026").await, 200, "{host}");
+        // ONVIF is off here, which shows that the name was accepted.
+        assert_eq!(ask(&s, "POST /onvif/device_service", host, "x").await, 404, "{host}");
+    }
+    assert_eq!(ask(&s, "GET /status.json", "a<b>", "x").await, 400);
+
+    s = start_with(Config { allowed_hosts: vec!["Cam.Example.org".into()], ..Config::default() }, quick())
+        .await;
+    assert_eq!(ask(&s, "GET /status.json", "cam.example.org:8080", "x").await, 200);
+    assert_eq!(ask(&s, "GET /status.json", "x.cam.example.org", "x").await, 403);
+    // With a password the name does not matter: browsers keep it from other names.
+    let s = start("s3cret", quick(), 32).await;
+    assert_eq!(ask(&s, "GET /status.json", "evil.example", "x").await, 401);
+}
+
+async fn open_from(s: &Server, ip: &str, data: &str) -> TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::new(ip.parse().unwrap(), 0)).unwrap();
+    let mut c = socket.connect(s.addr).await.unwrap();
+    c.write_all(data.as_bytes()).await.unwrap();
+    c
+}
+
+async fn answer(c: &mut TcpStream) -> u16 {
+    let mut got = Vec::new();
+    read_until(c, &mut got, b"\r\n\r\n").await;
+    split(&got).0
+}
+
+const OPTIONS: &str = "OPTIONS rtsp://h/h264_none.sdp RTSP/1.0\r\nCSeq: 1\r\n\r\n";
+
+#[tokio::test]
+async fn strangers_cannot_use_up_the_connections() {
+    let s = start("s3cret", Limits::default(), 32).await;
+    // Logged in over each protocol, then quiet.
+    let mut video =
+        open_from(&s, "127.0.0.1", &format!("GET /video HTTP/1.1\r\nHost: x\r\n{AUTH}\r\n")).await;
+    assert_eq!(answer(&mut video).await, 200);
+    let get = format!("GET /status.json HTTP/1.1\r\nHost: x\r\n{AUTH}\r\n");
+    let mut poll = open_from(&s, "127.0.0.1", &get).await;
+    read_until(&mut poll, &mut Vec::new(), b"video_connections").await;
+    let mut rtsp = open_from(
+        &s,
+        "127.0.0.1",
+        &format!("DESCRIBE rtsp://h/jpeg_none.sdp RTSP/1.0\r\nCSeq: 1\r\n{AUTH}\r\n"),
+    )
+    .await;
+    answer(&mut rtsp).await;
+
+    // Same device, no password, more than all slots, several kinds.
+    let mut flood = Vec::new();
+    for i in 0..60 {
+        let data = ["", "GET / HT", OPTIONS][i % 3];
+        flood.push(open_from(&s, "127.0.0.1", data).await);
+        if i % 3 == 2 {
+            assert_eq!(answer(flood.last_mut().unwrap()).await, 200);
+        }
+    }
+    for ip in ["127.0.0.1", "127.0.0.2"] {
+        let mut c = open_from(&s, ip, &get).await;
+        assert_eq!(answer(&mut c).await, 200, "{ip} is locked out");
+    }
+    // Whoever has logged in stays connected.
+    poll.write_all(get.as_bytes()).await.unwrap();
+    read_until(&mut poll, &mut Vec::new(), b"video_connections").await;
+    rtsp.write_all(OPTIONS.as_bytes()).await.unwrap();
+    read_until(&mut rtsp, &mut Vec::new(), b"RTSP/1.0 200").await;
+    s.app.hub.push_jpeg(jpeg(5, 50));
+    read_until(&mut video, &mut Vec::new(), &[5; 50]).await;
+}
+
+#[tokio::test]
+async fn refused_logins_do_not_keep_the_connection() {
+    let s = start("s3cret", Limits::default(), 32).await;
+    let mut c = s.open(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    let mut all = Vec::new();
+    timeout(Duration::from_secs(2), c.read_to_end(&mut all)).await.expect("still open").unwrap();
+    let (status, head, _) = split(&all);
+    assert!(status == 401 && head.contains("connection: close"), "{head}");
+}
+
+#[tokio::test]
+async fn open_camera_keeps_room_for_others() {
+    let s = start("", Limits::default(), 32).await;
+    let get = "GET /video HTTP/1.1\r\nHost: camera\r\n\r\n";
+    let mut streams = Vec::new();
+    // Enough for Home Assistant and a recorder on one machine.
+    for i in 0..16 {
+        let mut c = open_from(&s, "127.0.0.1", get).await;
+        assert_eq!(answer(&mut c).await, 200, "{i}");
+        streams.push(c);
+    }
+    assert_eq!(answer(&mut open_from(&s, "127.0.0.1", get).await).await, 503);
+    assert_eq!(answer(&mut open_from(&s, "127.0.0.2", get).await).await, 200);
+    // Nobody can prove who he is here, so running streams are not thrown out.
+    s.app.hub.push_jpeg(jpeg(5, 50));
+    for c in &mut streams {
+        read_until(c, &mut Vec::new(), &[5; 50]).await;
     }
 }
 
@@ -450,8 +554,7 @@ async fn bad_input_and_slow_clients() {
         slow.push(s.open(start.as_bytes()).await);
     }
     sleep(Duration::from_millis(100)).await;
-    let mut c = s.open(b"GET / HTTP/1.1\r\n\r\n").await;
-    read_until(&mut c, &mut Vec::new(), b" 503 ").await;
+    assert_eq!(s.status("GET /", "").await, 401);
     for mut c in slow {
         let mut all = Vec::new();
         let _ = timeout(Duration::from_secs(3), c.read_to_end(&mut all)).await.expect("still open");

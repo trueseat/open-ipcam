@@ -65,15 +65,18 @@ async fn authentication() {
     for public in ["<d:GetSystemDateAndTime/>", "<d:GetCapabilities/>", "<d:GetServices/>"] {
         assert_eq!(send(&app, "/onvif/device_service", "", public).await.status, 200);
     }
-    // A clock that is years off must not matter.
-    let good = token("admin", "s3cret", b"n1", "2011-01-01T00:00:00Z");
+    // The camera's clock being years behind must not matter.
+    let ahead = &*format_time(unix_now() + 100_000_000);
+    let good = token("admin", "s3cret", b"n1", ahead);
     assert_eq!(send(&app, "/", &good, info).await.status, 200);
     for bad in [
         String::new(),
         good,
-        token("admin", "wrong", b"n2", "2011-01-01T00:00:00Z"),
-        token("root", "s3cret", b"n3", "2011-01-01T00:00:00Z"),
-        token("admin", "s3cret", b"", "2011-01-01T00:00:00Z"),
+        // Recorded in the past; correct, but anything could be in the body.
+        token("admin", "s3cret", b"n4", &format_time(unix_now() - 3600)),
+        token("admin", "wrong", b"n2", ahead),
+        token("root", "s3cret", b"n3", ahead),
+        token("admin", "s3cret", b"", ahead),
         "<w:Security xmlns:w=\"urn:w\"><w:UsernameToken><w:Username>admin</w:Username></w:UsernameToken></w:Security>".into(),
     ] {
         let r = send(&app, "/", &bad, info).await;

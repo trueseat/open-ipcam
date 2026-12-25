@@ -44,13 +44,11 @@
                 android:id="@+id/hints"
                 style="@style/Warning" />
 
-            <TextureView
-                android:id="@+id/preview"
-                android:layout_width="match_parent"
-                android:layout_height="240dp"
-                android:layout_marginTop="8dp"
-                android:contentDescription="@string/preview_description"
-                android:visibility="gone" />
+            <FrameLayout
+            android:id="@+id/preview_frame"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp" />
 
             <Button
                 android:id="@+id/preview_button"
@@ -117,7 +115,11 @@
                 style="@style/Button.Quiet"
                 android:text="@string/camera_allow" />
 
-            <Switch
+            <TextView
+            style="@style/Soft"
+            android:text="@string/camera_explain" />
+
+        <Switch
                 android:id="@+id/sound"
                 style="@style/Toggle"
                 android:text="@string/sound" />
@@ -165,7 +167,21 @@
                 style="@style/Button.Quiet"
                 android:text="@string/battery_allow" />
 
+            <LinearLayout
+            android:id="@+id/unused_group"
+            style="@style/Group">
+
             <TextView
+                style="@style/Soft"
+                android:text="@string/unused_explain" />
+
+            <Button
+                android:id="@+id/unused_button"
+                style="@style/Button.Quiet"
+                android:text="@string/unused_allow" />
+        </LinearLayout>
+
+        <TextView
                 style="@style/Soft"
                 android:text="@string/vendor_explain" />
 

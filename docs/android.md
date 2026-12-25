@@ -8,7 +8,11 @@ Android 8.0 (API 26) or later, no Google Play services.
 1. Open the app, allow the camera, and the microphone if you want sound.
 2. Note or change the generated password.
 3. Tap *Allow running all the time* (battery exemption).
-4. Tap *Start camera*, then open your dashboard app again.
+4. Android 11 and later: tap *Keep working when not opened* and switch off the
+   restriction for unused apps. Otherwise Android
+   [withdraws the camera permission](https://developer.android.com/topic/performance/app-hibernation)
+   after a few months in which nobody opened the app, even though it was running.
+5. Tap *Start camera*, then open your dashboard app again.
 
 The app then shows what to enter in Home Assistant.
 
@@ -38,6 +42,12 @@ Ways around the tap:
 - **Default home app.** The system opens the home app at boot, but then this app would
   take the place of your launcher. Not implemented.
 
+The window opens by itself at most three times in a row, and not again once Android has
+refused the camera although the window was visible. The notification stays.
+
+On Android 8 to 10 devices with Google Play, the Play Protect settings may contain a
+similar switch for unused apps. The app cannot check that one.
+
 Force-stopping the app in the system settings disables all automatic starts until it
 is opened again. That is Android's rule.
 
@@ -48,6 +58,11 @@ is opened again. That is Android's rule.
 - The camera is reopened after errors with waits of 1 to 30 seconds, and as soon as
   another app has released it. Without frames for 10 seconds it is restarted; if the
   device refuses the picture size, the next smaller one is used.
+- H.264 tries every encoder of the device at several sizes, and returns to full size
+  later. If none works, or OpenGL does not, the app offers JPEG only and tries again
+  every hour.
+- A hanging camera thread is replaced. If that does not help, the app restarts itself
+  where the camera can then return without a tap; elsewhere it asks for help.
 - The server keeps answering while the camera is away.
 - A job checks every 15 minutes whether the service still runs.
 - Some makers kill background apps anyway. *More settings from the device maker*

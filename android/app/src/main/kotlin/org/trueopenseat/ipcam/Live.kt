@@ -13,7 +13,9 @@ object Live {
     enum class Camera { CLOSED, OPENING, STREAMING, BUSY, BLOCKED, FAILED }
 
     @Volatile var service = Service.STOPPED
-    @Volatile var camera = Camera.CLOSED
     @Volatile var serverError: String? = null
     @Volatile var engine: CameraEngine? = null
+
+    /** Of the current engine: one that is being closed no longer counts. */
+    val camera get() = engine?.state ?: Camera.CLOSED
 }

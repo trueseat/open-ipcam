@@ -21,6 +21,9 @@ object Restore {
 
         /** Serve without a picture and ask for a tap on a notification. */
         ASK_FOR_TAP,
+
+        /** Android took the permission back, or it was granted only once. */
+        ASK_FOR_PERMISSION,
     }
 
     data class Facts(
@@ -35,7 +38,8 @@ object Restore {
     )
 
     fun decide(f: Facts): Step = when {
-        !f.enabled || !f.wanted || !f.cameraGranted -> Step.NOTHING
+        !f.enabled || !f.wanted -> Step.NOTHING
+        !f.cameraGranted -> Step.ASK_FOR_PERMISSION
         f.sdk < 30 || f.deviceOwner -> Step.START
         f.selfReopen && f.canOverlay -> Step.OPEN_ACTIVITY
         else -> Step.ASK_FOR_TAP

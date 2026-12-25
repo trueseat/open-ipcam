@@ -6,21 +6,23 @@ use roxmltree::Document;
 use sha1::{Digest, Sha1};
 use std::collections::BTreeSet;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Accepted difference between a token's `Created` and the expected time.
 const WINDOW: i64 = 600;
 pub const WRONG: &str = "wrong user name or password";
 const MAX_SEEN: usize = 4096;
-const CLIENT_CLOCK_IDLE: Duration = Duration::from_secs(3600);
+/// 2026-12-24. No clock that shows an earlier time can be right, and no token that
+/// is older can be fresh. May be moved forward with a release.
+const RELEASED: i64 = 1_798_070_400;
+pub const STALE: &str = "token is too old; is the clock of the camera ahead of the client's?";
 
 type Hash = [u8; 20];
 
-/// Clock of the client that is furthest ahead, learned from valid tokens.
+/// Clock of a client that is ahead of ours, learned from valid tokens.
 struct ClientClock {
     created: i64,
     at: Instant,
-    used: Instant,
 }
 
 #[derive(Default)]
@@ -79,31 +81,32 @@ impl Auth {
         self.fresh(created, hash.into(), unix_now(), Instant::now())
     }
 
-    /// Replay protection that works although tablet clocks can be years off and
-    /// Home Assistant does not compensate. Good is: near our own clock, or not much
-    /// older than the newest valid token, since recorded messages are always old.
+    /// Replay protection. A token must be near our own clock, unless that clock is
+    /// clearly wrong: it shows a time before this program existed, or a valid token
+    /// comes from its future, which no recording can if the clock is right. Then the
+    /// newest valid token sets the time. Tablets with an empty battery start years
+    /// behind, and Home Assistant does not compensate, so they must work.
+    ///
+    /// What remains: a camera whose clock is behind accepts, after a restart and until
+    /// the first real login, one replay of each token recorded since `RELEASED` (or
+    /// since the time it shows). With a right clock that shrinks to the last
+    /// `WINDOW` seconds, or to tokens of a client whose own clock was ahead. A camera
+    /// clock that is *ahead* by more than `WINDOW` keeps clients out, as their tokens
+    /// look just like recordings; the log says so.
     fn fresh(&self, created: i64, hash: Hash, now: i64, at: Instant) -> Result<(), &'static str> {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        // A client that corrected its clock backwards gets in again after a while.
-        if seen.clock.as_ref().is_some_and(|c| at.saturating_duration_since(c.used) > CLIENT_CLOCK_IDLE) {
-            seen.clock = None;
-        }
         let expected =
             seen.clock.as_ref().map(|c| c.created + at.saturating_duration_since(c.at).as_secs() as i64);
-        let client_ok = expected.is_none_or(|e| created >= e - WINDOW);
-        if !client_ok && (created - now).abs() > WINDOW {
-            return Err("token is too old; compare the clocks of client and camera");
+        let near = (created - now).abs() <= WINDOW;
+        let ahead = created > now && created >= RELEASED && expected.is_none_or(|e| created >= e - WINDOW);
+        if !near && !ahead {
+            return Err(STALE);
         }
         if !seen.digests.insert((created, hash)) {
             return Err("token was used before");
         }
-        match &mut seen.clock {
-            Some(c) if expected.is_some_and(|e| created <= e) => {
-                if client_ok {
-                    c.used = at;
-                }
-            }
-            clock => *clock = Some(ClientClock { created, at, used: at }),
+        if !near && expected.is_none_or(|e| created > e) {
+            seen.clock = Some(ClientClock { created, at });
         }
         let oldest = expected.map_or(now, |e| e.min(now)) - WINDOW;
         while seen.digests.len() > MAX_SEEN
@@ -118,6 +121,7 @@ impl Auth {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn comparison() {
@@ -125,23 +129,51 @@ mod tests {
         assert!(!same(b"abc", b"abd") && !same(b"ab", b"abc") && !same(b"abc", b"ab") && !same(b"", b"\0"));
     }
 
+    /// Some time after the release, 2027-01-15.
+    const REAL: i64 = 1_800_000_000;
+    const DAY: i64 = 86_400;
+
     #[test]
-    fn replay_and_skew() {
-        let a = Auth::default();
+    fn recorded_tokens_are_refused_after_a_restart() {
         let t = Instant::now();
-        // The camera thinks it is 1970, the client knows better.
-        let real = 1_800_000_000;
-        assert!(a.fresh(real, [1; 20], 100, t).is_ok());
-        assert!(a.fresh(real, [1; 20], 100, t).is_err());
-        assert!(a.fresh(real + 5, [2; 20], 105, t + Duration::from_secs(5)).is_ok());
-        assert!(a.fresh(real - 3600, [3; 20], 105, t + Duration::from_secs(5)).is_err());
-        // A second client in line with the camera's clock is fine as well.
-        assert!(a.fresh(105, [4; 20], 105, t + Duration::from_secs(5)).is_ok());
-        assert!(a.fresh(105, [4; 20], 105, t + Duration::from_secs(5)).is_err());
-        // Much later the old token is still refused.
-        let later = t + Duration::from_secs(3000);
-        assert!(a.fresh(real + 3000, [5; 20], 3100, later).is_ok());
-        assert!(a.fresh(real, [1; 20], 3100, later).is_err());
+        for age in [WINDOW + 1, 3600, DAY, 400 * DAY] {
+            assert!(Auth::default().fresh(REAL - age, [1; 20], REAL, t).is_err(), "{age} s old");
+        }
+        assert!(Auth::default().fresh(REAL - 60, [1; 20], REAL, t).is_ok());
+    }
+
+    #[test]
+    fn recorded_tokens_are_refused_after_a_quiet_time() {
+        let hours = |h: u64| Duration::from_secs(h * 3600);
+        let t = Instant::now();
+        let a = Auth::default();
+        assert!(a.fresh(REAL, [1; 20], REAL, t).is_ok());
+        assert!(a.fresh(REAL, [1; 20], REAL + 7200, t + hours(2)).is_err());
+        // The same with a camera that thinks it is 1970.
+        let a = Auth::default();
+        assert!(a.fresh(REAL, [1; 20], 100, t).is_ok());
+        assert!(a.fresh(REAL, [1; 20], 7300, t + hours(2)).is_err());
+        assert!(a.fresh(REAL, [2; 20], 7300, t + hours(2)).is_err());
+        assert!(a.fresh(REAL + 7200, [3; 20], 7300, t + hours(2)).is_ok());
+    }
+
+    #[test]
+    fn slow_camera_clocks_do_not_lock_clients_out() {
+        let t = Instant::now();
+        let later = t + Duration::from_secs(5);
+        // 1970 after an empty battery, and a day behind.
+        for now in [100, REAL - DAY] {
+            let a = Auth::default();
+            assert!(a.fresh(REAL, [1; 20], now, t).is_ok());
+            assert!(a.fresh(REAL, [1; 20], now, t).is_err());
+            assert!(a.fresh(REAL + 5, [2; 20], now + 5, later).is_ok());
+            assert!(a.fresh(REAL - 3600, [3; 20], now + 5, later).is_err());
+            // Another client in line with the camera's clock is fine as well.
+            assert!(a.fresh(now, [4; 20], now + 5, later).is_ok());
+            assert!(a.fresh(now, [4; 20], now + 5, later).is_err());
+        }
+        // Older than this program, so certainly recorded or nonsense.
+        assert!(Auth::default().fresh(REAL - 400 * DAY, [1; 20], 100, t).is_err());
     }
 
     #[test]

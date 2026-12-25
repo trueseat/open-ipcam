@@ -46,21 +46,36 @@ class VideoEncoder(
             val s = codec.createInputSurface()
             surface = s
             codec.start()
-            check(gl.addOutput(OUTPUT, s, dim, fps)) { "encoder surface refused" }
+            check(gl.addEncoder(s, dim, fps)) { "encoder surface refused" }
         } catch (e: RuntimeException) {
             release()
             throw e
         }
     }
 
-    fun requestKeyframe() {
+    fun requestKeyframe() = attempt {
         codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+    }
+
+    /** The camera delivers nothing, so the encoder cannot either. */
+    fun excuse() {
+        lastOutputMs = SystemClock.elapsedRealtime()
+    }
+
+    /** A failing codec costs this encoder only, not the camera. */
+    private inline fun attempt(block: () -> Unit) {
+        if (released) return
+        try {
+            block()
+        } catch (e: RuntimeException) {
+            onFailure(this, e.toString())
+        }
     }
 
     fun release() {
         if (released) return
         released = true
-        gl.removeOutput(OUTPUT)
+        gl.removeEncoder()
         runCatching { codec.stop() }
         runCatching { codec.release() }
         surface?.release()
@@ -86,20 +101,9 @@ class VideoEncoder(
         override fun onInputBufferAvailable(c: MediaCodec, index: Int) = Unit
         override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) = Unit
         override fun onError(c: MediaCodec, e: MediaCodec.CodecException) = attempt { throw e }
-
-        private fun attempt(block: () -> Unit) {
-            if (released) return
-            try {
-                block()
-            } catch (e: RuntimeException) {
-                onFailure(this@VideoEncoder, e.toString())
-            }
-        }
     }
 
     companion object {
-        private const val OUTPUT = "encoder"
-
         /** [sixths] of the size, in whole macroblocks unless unchanged. */
         fun scaled(d: Picture.Dim, sixths: Int) = if (sixths == 6) {
             d

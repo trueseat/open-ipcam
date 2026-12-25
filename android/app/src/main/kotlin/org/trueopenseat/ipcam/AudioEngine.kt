@@ -84,8 +84,11 @@ class AudioEngine(private val codecs: Codecs) {
                         Log.w(TAG, "AAC encoder", e)
                         aac?.release()
                         aac = null
-                        if (++aacFailures == 3) codecs.aacFailed()
-                        if (aacFailures >= 3) aacWanted = false
+                        if (++aacFailures == 3) {
+                            aacFailures = 0
+                            aacWanted = false
+                            codecs.aacFailed()
+                        }
                     }
                 } else {
                     aac?.release()

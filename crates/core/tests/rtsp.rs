@@ -366,3 +366,60 @@ async fn hostile_connections() {
         assert!(got.is_empty() || got.starts_with(format!("RTSP/1.0 {status}").as_bytes()));
     }
 }
+
+/// Sets up and starts an interleaved session.
+async fn play_tcp(s: &Server) -> Client {
+    give_params(&s.hub);
+    let url = format!("rtsp://{}/h264_none.sdp", s.addr);
+    let mut c = Client::connect(s.addr).await;
+    assert_eq!(c.request("SETUP", &url, "Transport: RTP/AVP/TCP;unicast\r\n").await.0, 200);
+    assert_eq!(c.request("PLAY", &url, "").await.0, 200);
+    c
+}
+
+fn keyframe() -> ipcam_core::media::H264Frame {
+    ipcam_core::media::H264Frame { nals: vec![vec![0x65, 1].into()], keyframe: true, pts_us: 0 }
+}
+
+#[tokio::test]
+async fn silent_client_without_media_is_dropped() {
+    // Also after a pause, when media was written before but is not any more.
+    for paused_before in [false, true] {
+        let s = start("").await;
+        let mut c = play_tcp(&s).await;
+        if paused_before {
+            s.hub.push_h264(keyframe());
+            assert_eq!(c.stream.read_u8().await.unwrap(), b'$');
+            c.stream.read_exact(&mut [0; 3]).await.unwrap();
+            // Swallow the rest: a report, the parameters and the picture.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = c.stream.try_read(&mut [0; 4096]);
+            assert_eq!(c.request("PAUSE", "*", "").await.0, 200);
+            assert_eq!(c.request("PLAY", "*", "").await.0, 200);
+        }
+        assert_eq!(s.hub.demand().borrow().h264, 1);
+        tokio::time::pause();
+        let end = tokio::time::timeout(Duration::from_secs(120), c.stream.read(&mut [0; 10])).await;
+        assert_eq!(end.expect("holds its slot for ever").unwrap(), 0);
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(s.hub.demand().borrow().h264, 0);
+    }
+}
+
+#[tokio::test]
+async fn silent_client_with_media_is_kept() {
+    let s = start("").await;
+    let mut c = play_tcp(&s).await;
+    s.hub.push_h264(keyframe());
+    assert_eq!(c.stream.peek(&mut [0]).await.unwrap(), 1);
+    tokio::time::pause();
+    // Reports keep going out, and the client never says anything.
+    let quiet = async {
+        loop {
+            assert_ne!(c.stream.read(&mut [0; 4096]).await.unwrap(), 0, "dropped");
+        }
+    };
+    assert!(tokio::time::timeout(Duration::from_secs(300), quiet).await.is_err());
+    assert_eq!(s.hub.demand().borrow().h264, 1);
+}

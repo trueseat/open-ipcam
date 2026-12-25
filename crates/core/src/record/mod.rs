@@ -28,15 +28,21 @@ use tokio::time::Instant;
 const SWITCH: &str = "video_recording";
 /// Time a source gets to deliver H.264 before Motion JPEG is tried.
 const H264_WAIT: Duration = Duration::from_secs(5);
-/// Time without any picture at all after which a recording gives up.
+/// Time without a first picture after which a recording gives up.
+/// Once pictures stop for this long, the file is finished; a new one starts when
+/// they return. Sound this far ahead of the last picture is not kept.
+const STALL: Duration = Duration::from_secs(5);
+const STALL_US: u64 = 5 * 1_000_000;
 const VIDEO_WAIT: Duration = Duration::from_secs(30);
 /// A new file starts at the next keyframe after this time or size.
 const SPLIT_US: u64 = 600 * 1_000_000;
 const SPLIT_BYTES: u64 = 1 << 30;
-/// So does one after a jump in the source's clock.
+/// So does one after a jump in the source's clock or a long pause in its sound.
 const GAP_US: u64 = 10 * 1_000_000;
 /// How often old recordings are looked for while writing.
 const PRUNE_BYTES: u64 = 16 << 20;
+/// Time a previous recorder in this process gets to let go of the directory.
+const LOCK_WAIT: Duration = Duration::from_secs(3);
 const MOTION_POLL: Duration = Duration::from_millis(250);
 /// A `motion_active` sensor not updated for this long no longer counts.
 const MOTION_STALE_MS: u64 = 10_000;
@@ -68,6 +74,8 @@ struct Shared {
     max_bytes: u64,
     runtime: Handle,
     control: Mutex<Control>,
+    /// Held for as long as this recorder lives, once it is ours.
+    lock: Mutex<Option<files::DirLock>>,
     /// The source failed to deliver H.264 before.
     no_h264: AtomicBool,
 }
@@ -84,8 +92,6 @@ impl Recorder {
     pub fn new(config: &Config, hub: Arc<Hub>, state: Arc<State>) -> Arc<Self> {
         let Some(dir) = config.recordings_dir.clone() else { return Arc::new(Self { shared: None }) };
         state.declare_switch(SWITCH, false);
-        // Listed now, before a new recording can add an unfinished file.
-        let leftovers = files::leftovers(&dir);
         let shared = Arc::new(Shared {
             hub,
             state,
@@ -96,11 +102,15 @@ impl Recorder {
             },
             runtime: Handle::current(),
             control: Mutex::default(),
+            lock: Mutex::default(),
             no_h264: AtomicBool::new(false),
         });
-        if !leftovers.is_empty() {
-            shared.runtime.spawn_blocking(|| leftovers.into_iter().for_each(files::recover));
-        }
+        let own = shared.clone();
+        shared.runtime.spawn_blocking(move || {
+            if let Err(e) = own.claim(Duration::ZERO) {
+                tracing::warn!("cannot use the recordings directory yet: {e}");
+            }
+        });
         let recorder = Arc::new(Self { shared: Some(shared.clone()) });
         if config.record_on_motion {
             let alive = Arc::downgrade(&recorder);
@@ -191,7 +201,11 @@ impl Shared {
     async fn session(self: Arc<Self>, id: u32, tag: Option<String>, stopped: oneshot::Receiver<()>) {
         let (tx, rx) = mpsc::channel(32);
         let writer = Writer::new(self.dir.clone(), self.max_bytes, tag);
-        let writer = tokio::task::spawn_blocking(move || writer.run(rx));
+        let own = self.clone();
+        let writer = tokio::task::spawn_blocking(move || {
+            own.claim(LOCK_WAIT)?;
+            writer.run(rx)
+        });
         let captured = tokio::select! {
             r = self.capture(&tx) => r,
             _ = stopped => Ok(()),
@@ -212,6 +226,35 @@ impl Shared {
             control.active = None;
             self.show(false);
         }
+    }
+
+    /// Makes the directory ours, then recovers what a crash left unfinished.
+    /// Files being written by somebody else must not be mistaken for that.
+    /// Blocks.
+    fn claim(self: &Arc<Self>, wait: Duration) -> io::Result<()> {
+        let mut lock = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if lock.is_some() {
+            return Ok(());
+        }
+        let deadline = std::time::Instant::now() + wait;
+        *lock = loop {
+            match files::DirLock::take(&self.dir) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                r => break Some(r?),
+            }
+        };
+        // Listed now, before a new recording can add an unfinished file.
+        let leftovers = files::leftovers(&self.dir);
+        if !leftovers.is_empty() {
+            let own = self.clone();
+            self.runtime.spawn_blocking(move || {
+                leftovers.into_iter().for_each(files::recover);
+                drop(own); // the lock lasts at least until here
+            });
+        }
+        Ok(())
     }
 
     /// Runs until dropped, the writer is gone or no picture arrives at all.
@@ -246,13 +289,24 @@ impl Shared {
         let mut sound = format.map(|_| self.hub.subscribe_pcm());
         let deadline = Instant::now() + VIDEO_WAIT;
         let mut started = false;
+        let (mut last, mut stalled) = (Instant::now(), true);
         loop {
+            // Pictures first: after a slow write they may be waiting already.
             let msg = tokio::select! {
+                biased;
                 v = video.recv() => match v {
-                    Ok(f) => { started = true; Msg::Jpeg(f, format) }
+                    Ok(f) => {
+                        started = true;
+                        (last, stalled) = (Instant::now(), false);
+                        Msg::Jpeg(f, format)
+                    }
                     Err(RecvError::Lagged(_)) => continue,
                     Err(RecvError::Closed) => return Ok(()),
                 },
+                () = tokio::time::sleep_until(last + STALL), if !stalled => {
+                    stalled = true;
+                    Msg::Stalled
+                }
                 c = next(&mut sound) => Msg::Pcm(c),
                 () = tokio::time::sleep_until(deadline), if !started => {
                     return Err("the camera delivers no pictures".into());
@@ -274,6 +328,7 @@ impl Shared {
     ) {
         let params = self.hub.h264_params();
         let mut frame = Some(first);
+        let (mut last, mut stalled) = (Instant::now(), false);
         loop {
             let msg = match frame.take() {
                 Some(f) => {
@@ -281,11 +336,19 @@ impl Shared {
                     Msg::H264(f, p, format)
                 }
                 None => tokio::select! {
-                    v = video.recv() => match v {
-                        Ok(f) => { frame = Some(f); continue }
-                        Err(RecvError::Lagged(_)) => Msg::Gap,
-                        Err(RecvError::Closed) => return,
-                    },
+                    biased;
+                    v = video.recv() => {
+                        (last, stalled) = (Instant::now(), false);
+                        match v {
+                            Ok(f) => { frame = Some(f); continue }
+                            Err(RecvError::Lagged(_)) => Msg::Gap,
+                            Err(RecvError::Closed) => return,
+                        }
+                    }
+                    () = tokio::time::sleep_until(last + STALL), if !stalled => {
+                        stalled = true;
+                        Msg::Stalled
+                    }
                     a = next(sound) => Msg::Aac(a),
                 },
             };
@@ -337,6 +400,8 @@ enum Msg {
     Pcm(Arc<PcmChunk>),
     /// Frames were lost: go on at the next keyframe.
     Gap,
+    /// No pictures for a while: finish the file and wait for more.
+    Stalled,
 }
 
 enum Mux {
@@ -390,6 +455,18 @@ impl Writer {
     fn handle(&mut self, msg: Msg) -> io::Result<()> {
         match msg {
             Msg::Gap => self.need_keyframe = true,
+            Msg::Stalled => {
+                if self.segment.is_some() {
+                    tracing::warn!(
+                        "the camera stopped delivering pictures, recording goes on when it returns"
+                    );
+                }
+                self.need_keyframe = true;
+                self.close()?;
+            }
+            // Pictures have stopped, or the sound's clock is wrong.
+            Msg::Aac(f) if self.too_far_ahead(f.pts_us) => {}
+            Msg::Pcm(c) if self.too_far_ahead(c.pts_us) => {}
             Msg::H264(f, params, format) => {
                 self.need_keyframe |= self.jumped(f.pts_us);
                 if f.keyframe {
@@ -406,7 +483,7 @@ impl Writer {
                 if !self.need_keyframe
                     && let Some(Segment { mux: Mux::Mp4(m), part, last_us, .. }) = &mut self.segment
                 {
-                    m.video(&f, &mut part.file)?;
+                    m.video(&f, part)?;
                     *last_us = f.pts_us;
                 }
             }
@@ -423,28 +500,40 @@ impl Writer {
                     self.open(Container::Avi, Mux::Avi(avi::Avi::new(&f, format)), f.pts_us)?;
                 }
                 if let Some(Segment { mux: Mux::Avi(m), part, last_us, .. }) = &mut self.segment {
-                    m.video(&f, &mut part.file)?;
+                    m.video(&f, part)?;
                     *last_us = f.pts_us;
                 }
             }
             Msg::Pcm(c) => {
                 if let Some(Segment { mux: Mux::Avi(m), part, .. }) = &mut self.segment {
-                    m.audio(&c, &mut part.file)?;
+                    if m.sound_pause(&c) <= GAP_US {
+                        m.audio(&c, part)?;
+                    } else {
+                        // AVI would need silence for all of it: a new file is cheaper.
+                        self.close()?;
+                    }
+                }
+                if self.segment.as_ref().is_some_and(|s| self.is_full(s.last_us)) {
+                    self.close()?;
                 }
             }
         }
         let written = self.segment.as_ref().map_or(0, |s| s.mux.written());
         if written >= self.pruned_at + PRUNE_BYTES.min(self.max_bytes / 8) {
             self.pruned_at = written;
-            files::prune(&self.dir, self.max_bytes, written);
+            files::prune(&self.dir, self.max_bytes, written, None);
         }
         Ok(())
     }
 
+    fn too_far_ahead(&self, sound_us: u64) -> bool {
+        self.segment.as_ref().is_some_and(|s| sound_us > s.last_us.saturating_add(STALL_US))
+    }
+
     fn jumped(&self, pts_us: u64) -> bool {
-        self.segment
-            .as_ref()
-            .is_some_and(|s| pts_us + 1_000_000 < s.last_us || pts_us > s.last_us.saturating_add(GAP_US))
+        self.segment.as_ref().is_some_and(|s| {
+            pts_us.saturating_add(1_000_000) < s.last_us || pts_us > s.last_us.saturating_add(GAP_US)
+        })
     }
 
     fn is_full(&self, pts_us: u64) -> bool {
@@ -465,13 +554,14 @@ impl Writer {
     fn close(&mut self) -> io::Result<()> {
         let Some(Segment { mut part, mut mux, .. }) = self.segment.take() else { return Ok(()) };
         let flushed = match &mut mux {
-            Mux::Mp4(m) => m.close(&mut part.file),
-            Mux::Avi(m) => m.close(&mut part.file),
+            Mux::Mp4(m) => m.close(&mut part),
+            Mux::Avi(m) => m.close(&mut part),
         };
-        if let Some(name) = part.finish()? {
+        let saved = part.finish()?;
+        if let Some(name) = &saved {
             tracing::info!("saved recording {name}");
         }
-        files::prune(&self.dir, self.max_bytes, 0);
+        files::prune(&self.dir, self.max_bytes, 0, saved.as_deref());
         flushed
     }
 }

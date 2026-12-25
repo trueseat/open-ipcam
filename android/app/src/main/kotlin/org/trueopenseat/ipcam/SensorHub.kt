@@ -9,11 +9,10 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.BatteryManager
-import android.os.Handler
 import android.os.SystemClock
 
 /** Reports battery, light, pressure and proximity, as far as the device has them. */
-class SensorHub(private val context: Context, private val handler: Handler) {
+class SensorHub(private val context: Context, private val handler: SafeHandler) {
     private val manager = context.getSystemService(SensorManager::class.java)
     private val kinds = mapOf(
         Sensor.TYPE_LIGHT to ("light" to "lx"),
@@ -38,15 +37,18 @@ class SensorHub(private val context: Context, private val handler: Handler) {
 
     private val events = object : SensorEventListener {
         override fun onAccuracyChanged(s: Sensor, accuracy: Int) = Unit
-        override fun onSensorChanged(e: SensorEvent) {
-            val type = e.sensor.type
-            val (name, unit) = kinds[type] ?: return
-            val now = SystemClock.elapsedRealtime()
-            // Proximity reports only changes, so each one counts.
-            if (type != Sensor.TYPE_PROXIMITY && now - (sent[type] ?: -10_000) < 1000) return
-            sent[type] = now
-            NativeBridge.setSensor(name, unit, e.values[0].toDouble())
-        }
+        // The sensor manager uses only our looper, not our handler.
+        override fun onSensorChanged(e: SensorEvent) = handler.guard { report(e) }
+    }
+
+    private fun report(e: SensorEvent) {
+        val type = e.sensor.type
+        val (name, unit) = kinds[type] ?: return
+        val now = SystemClock.elapsedRealtime()
+        // Proximity reports only changes, so each one counts.
+        if (type != Sensor.TYPE_PROXIMITY && now - (sent[type] ?: -10_000) < 1000) return
+        sent[type] = now
+        NativeBridge.setSensor(name, unit, e.values[0].toDouble())
     }
 
     private val battery = object : BroadcastReceiver() {

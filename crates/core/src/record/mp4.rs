@@ -71,7 +71,7 @@ impl Mp4 {
         &self.params
     }
 
-    pub fn video(&mut self, f: &H264Frame, out: &mut File) -> io::Result<()> {
+    pub fn video(&mut self, f: &H264Frame, out: &mut impl Write) -> io::Result<()> {
         // Parameter sets live in the header; delimiters are not allowed to matter.
         let nals = f.nals.iter().filter(|n| n.first().is_some_and(|b| !matches!(b & 31, 7..=9)));
         let mut data = Vec::new();
@@ -127,7 +127,7 @@ impl Mp4 {
     }
 
     /// Writes what is buffered; `end` is the time of the next picture.
-    fn flush(&mut self, end: u64, out: &mut File) -> io::Result<()> {
+    fn flush(&mut self, end: u64, out: &mut impl Write) -> io::Result<()> {
         if self.video.is_empty() {
             return Ok(());
         }
@@ -148,7 +148,7 @@ impl Mp4 {
         Ok(())
     }
 
-    pub fn close(&mut self, out: &mut File) -> io::Result<()> {
+    pub fn close(&mut self, out: &mut impl Write) -> io::Result<()> {
         let end = self.video.last().map_or(0, |s| s.time + self.last_step.min(VIDEO_RATE));
         self.flush(end, out)
     }

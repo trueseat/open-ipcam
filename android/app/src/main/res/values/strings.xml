@@ -5,6 +5,7 @@
 
     <string name="setup_title">Set up</string>
     <string name="camera_allow">Allow camera and notifications</string>
+    <string name="camera_explain">Choose “While using the app”. With “Only this time” the camera stops working after a while.</string>
     <string name="camera_allowed">Camera allowed</string>
     <string name="permission_denied">Android no longer asks. Allow the camera in the app\'s settings.</string>
     <string name="sound">Stream sound from the microphone</string>
@@ -14,6 +15,9 @@
     <string name="battery_explain">Android saves battery by pausing apps it thinks are idle. This camera must be exempt from that.</string>
     <string name="battery_allow">Allow running all the time</string>
     <string name="battery_allowed">May run all the time</string>
+    <string name="unused_explain">Android takes the camera away from apps that nobody opens for a few months, even while they run. Switch that off for this app: look for “Manage app if unused”, “Pause app activity if unused” or “Remove permissions if app isn\'t used”.</string>
+    <string name="unused_allow">Keep working when not opened</string>
+    <string name="unused_allowed">Keeps working when not opened</string>
     <string name="vendor">More settings from the device maker</string>
     <string name="vendor_explain">Some makers stop background apps on top of that. If yours has a setting for auto-start or background activity, allow it for this app.</string>
     <string name="vendor_none">No extra settings found; look for auto-start or background activity in the system settings.</string>
@@ -53,6 +57,8 @@
     <string name="address">Address: %1$s</string>
     <string name="no_address">No network address. Connect to Wi-Fi.</string>
     <string name="hint_battery">Battery saving is on for this app, so Android may stop the camera.</string>
+    <string name="hint_camera">The camera permission is missing. Allow it below.</string>
+    <string name="hint_unused">Android may take the camera away if nobody opens this app for months. Open “Change settings” and tap “Keep working when not opened”.</string>
     <string name="hint_notifications">Notifications are off, so you will not hear about problems after a restart.</string>
     <string name="hint_overlay">“Reopen by itself” still needs the permission to display over other apps.</string>
     <string name="preview_show">Show preview</string>
@@ -70,5 +76,9 @@
     <string name="channel_resume">Camera needs a tap</string>
     <string name="resume_title">Tap to bring the camera back</string>
     <string name="resume_text">Android gives the camera back only after a tap. Your other app returns right after.</string>
+    <string name="permission_title">Camera permission missing</string>
+    <string name="permission_text">Android has withdrawn the permission, so the camera is off. Tap to allow it again.</string>
+    <string name="stuck_title">The camera does not respond</string>
+    <string name="stuck_text">Several attempts to revive it failed. Restarting the device should help.</string>
     <string name="resuming">Starting the camera…</string>
 </resources>

@@ -693,7 +693,12 @@ impl Onvif {
             let login = app.logins.attempt(peer, || match self.auth.check(&app.config, &doc) {
                 Ok(()) => Some(true),
                 Err(reason) => {
-                    tracing::debug!(reason, "ONVIF request refused");
+                    if reason == auth::STALE {
+                        // Otherwise the user only sees a wrong password.
+                        tracing::warn!(%peer, "ONVIF login refused: {reason}");
+                    } else {
+                        tracing::debug!(reason, "ONVIF request refused");
+                    }
                     // Old or repeated tokens are no guesses.
                     (reason == auth::WRONG).then_some(false)
                 }

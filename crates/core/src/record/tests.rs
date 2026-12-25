@@ -411,7 +411,7 @@ async fn records_from_the_hub_only_while_asked() {
     until("file", || r.rec.list().len() == 1).await;
     assert_eq!(*r.hub.demand().borrow(), crate::Demand::default());
     let name = r.rec.list()[0].name.clone();
-    assert!(name.ends_with("Z_front_door.mp4"), "{name}");
+    assert!(name.ends_with("Z-000001_front_door.mp4"), "{name}");
     assert_eq!(probe(&r.rec.path(&name).unwrap())[0].1, 75);
     for bad in ["", "..", "../x.mp4", "/etc/passwd", "ipcam_20260101T000000Z.mp4"] {
         assert!(r.rec.path(bad).is_none() && r.rec.delete(bad).is_err());
@@ -482,6 +482,7 @@ async fn motion_starts_and_stops_but_yields_to_the_user() {
 async fn unusable_directory_turns_the_switch_off() {
     let Some((p, video)) = h264("320x240", 1) else { return };
     let r = rig("unusable", false);
+    until("lock", || r.dir.0.join(".ipcam.lock").exists()).await;
     std::fs::remove_dir_all(&r.dir.0).unwrap();
     std::fs::write(&r.dir.0, "a file").unwrap();
     r.hub.set_h264_params(p);
@@ -499,4 +500,191 @@ async fn disabled_without_a_directory() {
     let rec = Recorder::new(&Config::default(), Arc::new(Hub::new()), state.clone());
     assert!(rec.start(None).is_err() && rec.stop().is_ok() && rec.list().is_empty());
     assert!(!rec.is_recording() && state.get(SWITCH).is_none());
+}
+
+fn total(dir: &Path) -> u64 {
+    files::list(dir).iter().map(|r| r.bytes).sum()
+}
+
+/// Shifts the clock of recorded messages.
+fn later(msgs: Vec<Msg>, by: u64) -> Vec<Msg> {
+    let shift = |m| match m {
+        Msg::H264(f, p, a) => Msg::H264(Arc::new(H264Frame { pts_us: f.pts_us + by, ..(*f).clone() }), p, a),
+        Msg::Aac(f) => Msg::Aac(Arc::new(AacFrame { pts_us: f.pts_us + by, ..(*f).clone() })),
+        Msg::Jpeg(f, a) => Msg::Jpeg(Arc::new(JpegFrame { pts_us: f.pts_us + by, ..(*f).clone() }), a),
+        m => m,
+    };
+    msgs.into_iter().map(shift).collect()
+}
+
+fn second_of_pcm(pts_us: u64) -> Msg {
+    Msg::Pcm(Arc::new(PcmChunk { data: vec![1; 88200].into(), pts_us }))
+}
+
+#[test]
+fn sound_without_pictures_is_not_hoarded() {
+    let (Some((p, video)), Some(audio)) = (h264("320x240", 2), aac(2)) else { return };
+    let d = TempDir::new("hoard-mp4");
+    let mut msgs = mix(&p, video.clone(), audio.clone());
+    // Ten minutes of sound alone, then the camera is back.
+    msgs.extend(
+        (0..25_000u64)
+            .map(|i| Msg::Aac(Arc::new(AacFrame { pts_us: 2_000_000 + i * 23_220, ..audio[0].clone() }))),
+    );
+    msgs.extend(later(mix(&p, video, audio), 600_000_000));
+    write(&d.0, u64::MAX, msgs).unwrap();
+    let all = files::list(&d.0);
+    assert_eq!(all.len(), 2);
+    for r in &all {
+        let s = probe(&d.0.join(&r.name));
+        assert!(s[0].1 == 50 && s[1].3 < 8.0, "{s:?}");
+    }
+
+    let Some(pics) = jpegs(20, 10) else { return };
+    let d = TempDir::new("hoard-avi");
+    let old = d.0.join("ipcam_20200101T000000Z.mp4");
+    std::fs::write(&old, vec![0; 1 << 20]).unwrap();
+    let mut msgs = vec![Msg::Jpeg(Arc::new(pics[0].clone()), Some(FORMAT)), second_of_pcm(0)];
+    msgs.extend(pics[1..].iter().map(|f| Msg::Jpeg(Arc::new(f.clone()), Some(FORMAT))));
+    msgs.extend((1..600).map(|i| second_of_pcm(i * 1_000_000)));
+    write(&d.0, 8 << 20, msgs).unwrap();
+    assert!(old.exists() && total(&d.0) < 3 << 20, "{}", total(&d.0));
+}
+
+#[test]
+fn sound_clock_jumps_do_not_fill_the_disk() {
+    let Some(pics) = jpegs(20, 10) else { return };
+    let jpeg = |f: &JpegFrame| Msg::Jpeg(Arc::new(f.clone()), Some(FORMAT));
+    let d = TempDir::new("pcm-jump");
+    let mut msgs = vec![jpeg(&pics[0]), second_of_pcm(0)];
+    msgs.extend(pics[1..].iter().map(jpeg));
+    msgs.push(second_of_pcm(300_000_000));
+    msgs.push(second_of_pcm(u64::MAX));
+    msgs.push(second_of_pcm(1_000_000));
+    write(&d.0, u64::MAX, msgs).unwrap();
+    assert!(total(&d.0) < 1 << 20, "{}", total(&d.0));
+    assert!(near(probe(&only(&d.0))[1].3, 2.0));
+
+    // The microphone pauses for a minute while pictures go on: no minute of
+    // silence, but sound again in a second file.
+    let d = TempDir::new("pcm-pause");
+    let mut msgs = Vec::new();
+    for i in 0..640u64 {
+        msgs.push(jpeg(&JpegFrame { pts_us: i * 100_000, ..pics[0].clone() }));
+        if i % 10 == 0 && !(20..600).contains(&i) {
+            msgs.push(second_of_pcm(i * 100_000));
+        }
+    }
+    let pictures = 640 * (pics[0].data.len() as u64 + 40);
+    write(&d.0, u64::MAX, msgs).unwrap();
+    assert!(total(&d.0) < pictures + 6 * 88200 + 20_000, "{}", total(&d.0));
+    assert_eq!(files::list(&d.0).len(), 2);
+    assert!(files::list(&d.0).iter().all(|r| probe(&d.0.join(&r.name)).len() == 2));
+}
+
+#[test]
+fn wrong_clocks_do_not_delete_the_newest() {
+    let Some((p, video)) = h264("320x240", 1) else { return };
+    let d = TempDir::new("clock");
+    let big = H264Frame { nals: vec![Bytes::from(vec![0x65; 400_000])], ..video[0].clone() };
+    let record = |max| {
+        write(&d.0, max, [Msg::H264(Arc::new(big.clone()), Some(p.clone()), None)]).unwrap();
+        files::list(&d.0)
+    };
+    // Recorded with a right clock, seen by a machine that thinks it is earlier.
+    let future = SystemTime::now() + Duration::from_secs(86400 * 365);
+    for name in ["ipcam_20990101T000000Z.mp4", "ipcam_20990101T000000Z-2.mp4"] {
+        let f = std::fs::File::create(d.0.join(name)).unwrap();
+        f.set_len(400_000).unwrap();
+        f.set_modified(future).unwrap();
+    }
+    let all = record(1 << 20);
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(!all[0].name.contains("2099"), "{all:?}");
+    let second = record(1 << 20)[0].name.clone();
+    // The clock fell back to 1970 for a while.
+    let f = std::fs::File::options().write(true).open(d.0.join(&second)).unwrap();
+    f.set_modified(UNIX_EPOCH).unwrap();
+    let all = record(1 << 20);
+    assert!(all.len() == 2 && all[1].name == second, "{all:?}");
+    // Even one that is too large on its own stays until the next.
+    let all = record(1000);
+    assert!(all.len() == 1 && all[0].name != second, "{all:?}");
+}
+
+#[test]
+fn full_disk_makes_room_from_old_recordings() {
+    let Some((p, video)) = h264("640x360", 5) else { return };
+    let d = TempDir::new("room");
+    let dir = d.0.to_str().unwrap();
+    let mounted = Command::new("mount").args(["-t", "tmpfs", "-o", "size=2m", "tmpfs", dir]).output();
+    if !mounted.is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: cannot mount a small file system");
+        return;
+    }
+    let result = std::panic::catch_unwind(|| {
+        std::fs::write(d.0.join("ipcam_20200101T000000Z.mp4"), vec![0; 1_700_000]).unwrap();
+        std::fs::write(d.0.join("others.bin"), vec![0; 200_000]).unwrap();
+        write(&d.0, u64::MAX, mix(&p, video, Vec::new())).unwrap();
+        assert_eq!(probe(&only(&d.0))[0].1, 125);
+        assert!(d.0.join("others.bin").exists());
+    });
+    Command::new("umount").arg(dir).status().unwrap();
+    result.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pictures_stop_and_return() {
+    let (Some((p, video)), Some(audio)) = (h264("320x240", 1), aac(1)) else { return };
+    let r = rig("stall", false);
+    r.hub.set_h264_params(p);
+    r.hub.set_audio_format(Some(FORMAT));
+    r.rec.start(None).unwrap();
+    until("demand", || r.hub.demand().borrow().h264 == 1).await;
+    let push = |by: u64| {
+        video.iter().for_each(|f| r.hub.push_h264(H264Frame { pts_us: f.pts_us + by, ..f.clone() }))
+    };
+    push(0);
+    // Only sound goes on.
+    let mut pts_us = 0;
+    until("first file", || {
+        pts_us += 10_000;
+        r.hub.push_aac(AacFrame { pts_us, ..audio[0].clone() });
+        r.rec.list().len() == 1
+    })
+    .await;
+    assert!(r.rec.is_recording() && r.state.is_on(SWITCH));
+    assert_eq!(r.hub.demand().borrow().h264, 1);
+    push(20_000_000);
+    until("second file", || !files::leftovers(&r.dir.0).is_empty()).await;
+    r.rec.stop().unwrap();
+    until("two files", || r.rec.list().len() == 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_recorder_keeps_its_hands_off() {
+    let Some((p, video)) = h264("320x240", 3) else { return };
+    let r = rig("lock", false);
+    r.hub.set_h264_params(p);
+    r.rec.start(None).unwrap();
+    until("demand", || r.hub.demand().borrow().h264 == 1).await;
+    video[..60].iter().for_each(|f| r.hub.push_h264(f.clone()));
+    until("file", || !files::leftovers(&r.dir.0).is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let config = Config { recordings_dir: Some(r.dir.0.clone()), ..Config::default() };
+    let other = Recorder::new(&config, Arc::new(Hub::new()), Arc::new(State::default()));
+    other.start(None).unwrap();
+    until("refusal", || !other.is_recording()).await;
+    assert_eq!(files::leftovers(&r.dir.0).len(), 1);
+    video[60..].iter().for_each(|f| r.hub.push_h264(f.clone()));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    r.rec.stop().unwrap();
+    until("saved", || r.rec.list().len() == 1).await;
+    assert_eq!(probe(&only(&r.dir.0))[0].1, 75);
+    // Once the first is gone, the directory is free again.
+    drop(r.rec);
+    other.start(None).unwrap();
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert!(other.is_recording());
 }

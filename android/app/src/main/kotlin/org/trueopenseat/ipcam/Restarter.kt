@@ -10,6 +10,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings.canDrawOverlays
 import android.util.Log
 
@@ -28,14 +29,15 @@ object Restarter {
         )
     }
 
+    /** For the life of the process: a reboot starts afresh. */
+    val limit = UnlockLimit()
+
     fun run(c: Context, wanted: Boolean = true) {
         if (Live.service == Live.Service.RUNNING) return
-        if (Restore.decide(facts(c, wanted)) == Restore.Step.NOTHING) return
-        try {
-            CameraService.start(c, visible = false)
-        } catch (e: IllegalStateException) { // ForegroundServiceStartNotAllowedException
-            Log.i(TAG, "service start refused: ${e.message}")
-            Notices.askForTap(c)
+        when (Restore.decide(facts(c, wanted))) {
+            Restore.Step.NOTHING -> return
+            Restore.Step.ASK_FOR_PERMISSION -> return Notices.askForPermission(c)
+            else -> CameraService.start(c, visible = false)
         }
         unlockCamera(c)
     }
@@ -43,6 +45,7 @@ object Restarter {
     /** Opens the small activity that gets us the camera, if the user allowed that. */
     fun unlockCamera(c: Context) {
         if (Restore.decide(facts(c, wanted = true)) != Restore.Step.OPEN_ACTIVITY) return
+        if (!limit.allow(SystemClock.elapsedRealtime())) return
         try {
             c.startActivity(Intent(c, ResumeActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         } catch (e: RuntimeException) {

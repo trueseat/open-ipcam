@@ -56,7 +56,7 @@ impl Avi {
         self.size
     }
 
-    pub fn video(&mut self, f: &Arc<JpegFrame>, out: &mut File) -> io::Result<()> {
+    pub fn video(&mut self, f: &Arc<JpegFrame>, out: &mut impl Write) -> io::Result<()> {
         if self.fps > 0 {
             return self.picture(f, out);
         }
@@ -68,7 +68,7 @@ impl Avi {
         Ok(())
     }
 
-    pub fn audio(&mut self, c: &Arc<PcmChunk>, out: &mut File) -> io::Result<()> {
+    pub fn audio(&mut self, c: &Arc<PcmChunk>, out: &mut impl Write) -> io::Result<()> {
         if self.audio.is_none() || c.pts_us < self.start_us {
             return Ok(());
         }
@@ -80,7 +80,22 @@ impl Avi {
         Ok(())
     }
 
-    fn begin(&mut self, out: &mut File) -> io::Result<()> {
+    /// How much sound is missing before this chunk, in microseconds.
+    pub fn sound_pause(&self, c: &PcmChunk) -> u64 {
+        match self.audio {
+            Some(f) if self.fps > 0 => {
+                c.pts_us.saturating_sub(self.start_us).saturating_sub(self.sound_us(f))
+            }
+            _ => 0,
+        }
+    }
+
+    /// Length of the sound written so far.
+    fn sound_us(&self, f: AudioFormat) -> u64 {
+        self.sound_bytes / (u64::from(f.channels) * 2) * 1_000_000 / u64::from(f.sample_rate)
+    }
+
+    fn begin(&mut self, out: &mut impl Write) -> io::Result<()> {
         let Some(last) = self.pictures.last() else { return Ok(()) };
         let span = last.pts_us.saturating_sub(self.start_us);
         let steps = self.pictures.len() as u64 - 1;
@@ -104,7 +119,7 @@ impl Avi {
         Ok(())
     }
 
-    fn picture(&mut self, f: &JpegFrame, out: &mut File) -> io::Result<()> {
+    fn picture(&mut self, f: &JpegFrame, out: &mut impl Write) -> io::Result<()> {
         let us = f.pts_us.saturating_sub(self.start_us);
         let slot = (us * self.fps + 500_000) / 1_000_000;
         // One slot early is jitter, more is a faster camera.
@@ -120,12 +135,12 @@ impl Avi {
         Ok(())
     }
 
-    fn pcm(&mut self, c: &PcmChunk, out: &mut File) -> io::Result<()> {
+    fn pcm(&mut self, c: &PcmChunk, out: &mut impl Write) -> io::Result<()> {
         let Some(f) = self.audio else { return Ok(()) };
         let block = u64::from(f.channels) * 2;
         let rate = u64::from(f.sample_rate);
         let us = c.pts_us.saturating_sub(self.start_us);
-        let have = self.sound_bytes / block * 1_000_000 / rate;
+        let have = self.sound_us(f);
         if have > us + AUDIO_SLACK_US {
             return Ok(());
         }
@@ -147,7 +162,7 @@ impl Avi {
         Ok(())
     }
 
-    fn chunk(&mut self, id: &[u8; 4], data: &[u8], out: &mut File) -> io::Result<()> {
+    fn chunk(&mut self, id: &[u8; 4], data: &[u8], out: &mut impl Write) -> io::Result<()> {
         let len = u32::try_from(data.len()).map_err(|_| io::ErrorKind::InvalidData)?;
         let mut buf = Vec::with_capacity(data.len() + 9);
         buf.extend(id);
@@ -160,7 +175,7 @@ impl Avi {
         out.write_all(&buf)
     }
 
-    pub fn close(&mut self, out: &mut File) -> io::Result<()> {
+    pub fn close(&mut self, out: &mut impl Write) -> io::Result<()> {
         if self.fps == 0 { self.begin(out) } else { Ok(()) }
     }
 }

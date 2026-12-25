@@ -6,13 +6,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const SOAP12: &str = "http://www.w3.org/2003/05/soap-envelope";
 const SOAP11: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 /// Real requests are below 4 KiB.
-const MAX_BYTES: usize = 32 * 1024;
-const MAX_NODES: u32 = 1000;
+const MAX_BYTES: usize = 8 * 1024;
+const MAX_NODES: u32 = 500;
+/// The parser compares each attribute and namespace of an element with the others.
+/// Every one of them needs an equals sign, and real requests have about 30.
+const MAX_EQUALS: usize = 128;
 
-/// Refuses DTDs (and with them custom entities), large and node-heavy input.
+/// Refuses DTDs (and with them custom entities) and input that is large or slow to
+/// parse, as this runs before any login.
 /// The parser keeps nodes in a flat list, so nesting costs no stack.
 pub fn parse(body: &[u8]) -> Option<Document<'_>> {
-    if body.len() > MAX_BYTES {
+    if body.len() > MAX_BYTES || body.iter().filter(|b| **b == b'=').count() > MAX_EQUALS {
         return None;
     }
     let text = std::str::from_utf8(body).ok()?.trim_start_matches('\u{feff}').trim_start();
@@ -213,6 +217,19 @@ mod tests {
         assert!(parse("<a>".repeat(5000).as_bytes()).is_none());
         assert!(parse(b"\xff\xfe").is_none());
         assert!(parse(b"\xef\xbb\xbf<a/>").is_some());
+    }
+
+    #[test]
+    fn attribute_floods_are_refused_unparsed() {
+        // Both fit into the size limit, but take quadratic time to parse.
+        let attributes: String = (0..900).map(|i| format!("a{i}='' ")).collect();
+        let namespaces: String = (0..600).map(|i| format!("xmlns:a{i}='b' ")).collect();
+        for flood in [attributes, namespaces] {
+            let text = format!("<a {flood}/>");
+            assert!(text.len() < 12_000 && parse(text.as_bytes()).is_none());
+        }
+        let normal: String = (0..60).map(|i| format!("xmlns:a{i}='b' ")).collect();
+        assert!(parse(format!("<a {normal}/>").as_bytes()).is_some());
     }
 
     #[test]

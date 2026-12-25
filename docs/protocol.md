@@ -28,5 +28,17 @@ the reason (never containing "Ok").
 ONVIF is served at `POST /onvif/device_service` (and sibling services) on the same
 port, with WS-Discovery on UDP 3702.
 
+Without a password, HTTP and ONVIF requests must name the camera by IP address,
+single-label name or local name (`.local`, `.lan`, `.home`, `.home.arpa`,
+`.internal`, `.localdomain`, `.localhost`, `.fritz.box`) in `Host`, or by a name in
+`allowed_hosts`; anything else gets `403`. This stops DNS rebinding.
+
+`max_clients` connections are served at once. With a password, one address (IPv6:
+one /64) may have about half as many that have not logged in, a refused HTTP request
+closes its connection, and when there is no room the oldest connection that has not
+logged in is closed. Without a password, one address gets about half of all
+connections. Clients without a place get `503`.
+
 The zoom setting is called `zoom`. Ten wrong passwords from one address, over any
-of the three protocols, pause logins from that address for five seconds.
+of the three protocols, pause logins from that address for five seconds. So do 30
+from one IPv6 /64, except for addresses that have logged in during the last day.

@@ -33,7 +33,8 @@ class LogicTest {
             val f = facts(sdk).copy(selfReopen = true, canOverlay = true)
             assertEquals(Step.NOTHING, Restore.decide(f.copy(enabled = false)))
             assertEquals(Step.NOTHING, Restore.decide(f.copy(wanted = false)))
-            assertEquals(Step.NOTHING, Restore.decide(f.copy(cameraGranted = false)))
+            assertEquals(Step.ASK_FOR_PERMISSION, Restore.decide(f.copy(cameraGranted = false)))
+            assertEquals(Step.NOTHING, Restore.decide(f.copy(cameraGranted = false, enabled = false)))
         }
     }
 

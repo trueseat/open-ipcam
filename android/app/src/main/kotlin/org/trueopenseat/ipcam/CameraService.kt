@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import org.json.JSONObject
@@ -42,7 +43,7 @@ class CameraService : Service() {
     private val codecs by lazy { Codecs() }
     private var active = false
     private var serverFailures = 0
-    private var hangs = 0
+    private val hangs = HangLimit()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -56,6 +57,7 @@ class CameraService : Service() {
         if (intent?.action == ACTION_STOP) {
             prefs.enabled = false
             CheckJob.cancel(this)
+            Notices.actionDone(this)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -67,6 +69,7 @@ class CameraService : Service() {
         }
         // startForeground() had to come first even if there is nothing to do.
         if (!prefs.enabled || !Permissions.camera(this)) {
+            if (prefs.enabled) Notices.askForPermission(this)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -78,10 +81,11 @@ class CameraService : Service() {
         main.post(refresh)
         if (Live.service == Live.Service.WAITING) {
             Notices.askForTap(this)
+            main.removeCallbacks(unlockAgain)
             for (delay in listOf(20_000L, 90_000L)) main.postDelayed(unlockAgain, delay)
         } else {
             main.removeCallbacks(unlockAgain)
-            Notices.tapDone(this)
+            Notices.actionDone(this)
         }
         return START_STICKY
     }
@@ -96,11 +100,20 @@ class CameraService : Service() {
         // and may say yes where the rules above do not promise it.
         val startTellsCamera = Build.VERSION.SDK_INT >= 34
         if (Permissions.camera(this) && (mayUseCamera || startTellsCamera)) {
-            if (tryForeground(cameraTypes(microphone))) {
+            var allowed = tryForeground(cameraTypes(microphone))
+            if (!allowed && visible && Live.service == Live.Service.WAITING) {
+                // Android remembers that this service was started at boot, and at boot no
+                // camera is allowed. Only leaving the foreground makes it look again.
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                allowed = tryForeground(cameraTypes(microphone))
+            }
+            if (allowed) {
                 hasMicrophone = microphone
                 Live.service = Live.Service.RUNNING
+                Restarter.limit.succeeded()
                 return true
             }
+            if (visible) Restarter.limit.refused()
         }
         if (Live.service == Live.Service.RUNNING) return true
         val waiting = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
@@ -218,7 +231,7 @@ class CameraService : Service() {
         engine?.release()
         engine = null
         Live.engine = null
-        Live.camera = Live.Camera.CLOSED
+        Live.serverError = null
         if (active) NativeBridge.stop()
         active = false
         wantH264 = false
@@ -265,12 +278,30 @@ class CameraService : Service() {
     /** Drivers can block forever; then a new engine takes over with new threads. */
     private fun replaceHangingEngine() {
         val e = engine ?: return
-        if (SystemClock.elapsedRealtime() - e.heartbeatMs < 45_000 || hangs >= MAX_HANGS) return
-        hangs++
-        Log.e(TAG, "camera thread hangs; replacing it")
-        e.release()
-        engine = null
-        bringUp(false)
+        val now = SystemClock.elapsedRealtime()
+        if (now - e.heartbeatMs < 45_000) return
+        when (hangs.hung(now)) {
+            HangLimit.Action.WAIT -> return
+            HangLimit.Action.REPLACE -> {
+                Log.e(TAG, "camera thread hangs; replacing it")
+                e.release()
+                engine = null
+                bringUp(false)
+            }
+            HangLimit.Action.GIVE_UP -> {
+                // A fresh process may help, but only where the camera then returns
+                // without anybody there. Otherwise keep serving and ask for help.
+                val step = Restore.decide(Restarter.facts(this, wanted = true))
+                if (step == Restore.Step.START || step == Restore.Step.OPEN_ACTIVITY) {
+                    Log.e(TAG, "camera thread keeps hanging; restarting the process")
+                    tearDown()
+                    // START_STICKY brings the service back.
+                    Process.killProcess(Process.myPid())
+                } else {
+                    Notices.cameraStuck(this)
+                }
+            }
+        }
     }
 
     private fun statusText(): String {
@@ -295,7 +326,6 @@ class CameraService : Service() {
         private const val ACTION_STOP = "org.trueopenseat.ipcam.STOP"
         private const val EXTRA_VISIBLE = "visible"
         private const val EXTRA_RELOAD = "reload"
-        private const val MAX_HANGS = 20
         private val CAMERA_KEYS = setOf(
             "ffc", "torch", "focus", "zoom", "night_vision", "exposure_lock", "whitebalance_lock", "keyframe",
         )
@@ -310,12 +340,18 @@ class CameraService : Service() {
 
         /** [visible]: called from an activity on screen, so Android grants the camera. */
         fun start(c: Context, visible: Boolean, reload: Boolean = false) {
-            c.startForegroundService(intent(c).putExtra(EXTRA_VISIBLE, visible).putExtra(EXTRA_RELOAD, reload))
+            try {
+                c.startForegroundService(intent(c).putExtra(EXTRA_VISIBLE, visible).putExtra(EXTRA_RELOAD, reload))
+            } catch (e: IllegalStateException) { // ForegroundServiceStartNotAllowedException
+                Log.i(TAG, "service start refused: ${e.message}")
+                Notices.askForTap(c)
+            }
         }
 
         fun stop(c: Context) {
             Prefs(c).enabled = false
             CheckJob.cancel(c)
+            Notices.actionDone(c)
             c.stopService(intent(c))
         }
     }

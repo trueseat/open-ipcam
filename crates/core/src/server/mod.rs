@@ -3,6 +3,7 @@ mod body;
 mod guard;
 pub use guard::{Brake, Login};
 mod http;
+mod slots;
 #[cfg(test)]
 mod tests;
 
@@ -91,7 +92,7 @@ async fn serve_with(
     mut shutdown: watch::Receiver<bool>,
     limits: Limits,
 ) -> io::Result<()> {
-    let slots = Arc::new(Semaphore::new(app.config.max_clients.min(Semaphore::MAX_PERMITS)));
+    let slots = slots::Slots::new(app.config.max_clients, app.config.auth_enabled());
     let rejecting = Arc::new(Semaphore::new(MAX_REJECTING));
     // Dropping the set, also when this future is dropped, ends every task in it.
     let mut tasks = JoinSet::new();
@@ -118,14 +119,16 @@ async fn serve_with(
                 }
             },
         };
-        if let Ok(slot) = slots.clone().try_acquire_owned() {
+        if let Some(slot) = slots.admit(peer.ip()) {
             let ctx = ctx.clone();
-            tasks.spawn(async move {
-                let _slot = slot;
-                if let Err(e) = connection(ctx, stream, peer).await {
-                    tracing::debug!(%peer, "connection ended: {e}");
+            tasks.spawn(slots::CURRENT.scope(slot.clone(), async move {
+                tokio::select! {
+                    _ = slot.evicted() => tracing::debug!(%peer, "connection made room for a newer one"),
+                    r = connection(ctx, stream, peer) => if let Err(e) = r {
+                        tracing::debug!(%peer, "connection ended: {e}");
+                    }
                 }
-            });
+            }));
         } else if let Ok(slot) = rejecting.clone().try_acquire_owned() {
             tasks.spawn(async move {
                 let _slot = slot;

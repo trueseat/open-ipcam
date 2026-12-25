@@ -21,6 +21,7 @@ import android.view.WindowInsets
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
@@ -51,10 +52,12 @@ class MainActivity : Activity() {
         setContentView(R.layout.activity_main)
         fitScreen()
         editing = savedInstanceState?.getBoolean("editing") ?: !prefs.setupDone
+        startAfterGrant = savedInstanceState?.getBoolean("start_after_grant") ?: false
         fillForm(prefs.load())
 
         v<View>(R.id.camera_button).setOnClickListener { ask(false) }
         v<View>(R.id.battery_button).setOnClickListener { askBattery() }
+        v<View>(R.id.unused_button).setOnClickListener { openUnusedSettings() }
         v<View>(R.id.vendor_button).setOnClickListener { openVendorSettings() }
         v<View>(R.id.start).setOnClickListener { saveAndStart() }
         v<View>(R.id.stop).setOnClickListener {
@@ -72,8 +75,7 @@ class MainActivity : Activity() {
         v<Switch>(R.id.reopen).setOnClickListener {
             if (v<Switch>(R.id.reopen).isChecked && !SystemSettings.canDrawOverlays(this)) askOverlay()
         }
-        v<View>(R.id.preview_button).setOnClickListener { showPreview(v<View>(R.id.preview).visibility != View.VISIBLE) }
-        v<TextureView>(R.id.preview).surfaceTextureListener = previewListener
+        v<View>(R.id.preview_button).setOnClickListener { showPreview(preview == null) }
         v<View>(R.id.copy_ipwebcam).setOnClickListener { copy(R.id.ha_ipwebcam) }
         v<View>(R.id.copy_onvif).setOnClickListener { copy(R.id.ha_onvif) }
     }
@@ -81,12 +83,15 @@ class MainActivity : Activity() {
     override fun onSaveInstanceState(out: Bundle) {
         super.onSaveInstanceState(out)
         out.putBoolean("editing", editing)
+        out.putBoolean("start_after_grant", startAfterGrant)
     }
 
     override fun onResume() {
         super.onResume()
         // Whatever stopped the service meanwhile, opening the app brings it back.
-        if (prefs.enabled && Permissions.camera(this)) CameraService.start(this, visible = true)
+        if (prefs.enabled) {
+            if (Permissions.camera(this)) CameraService.start(this, visible = true) else editing = true
+        }
         handler.post(tick)
     }
 
@@ -99,6 +104,7 @@ class MainActivity : Activity() {
     private val tick = object : Runnable {
         override fun run() {
             show()
+            reattachPreview()
             handler.postDelayed(this, 1000)
         }
     }
@@ -212,6 +218,14 @@ class MainActivity : Activity() {
             open(Intent(SystemSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
     }
 
+    /** What AndroidX's createManageUnusedAppRestrictionsIntent() opens. */
+    private fun openUnusedSettings() {
+        val action = if (Build.VERSION.SDK_INT == 30) Intent.ACTION_AUTO_REVOKE_PERMISSIONS
+        else SystemSettings.ACTION_APPLICATION_DETAILS_SETTINGS
+        open(Intent(action, packageUri())) ||
+            open(Intent(SystemSettings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri()))
+    }
+
     private fun askOverlay() {
         open(Intent(SystemSettings.ACTION_MANAGE_OVERLAY_PERMISSION, packageUri())) ||
             open(Intent(SystemSettings.ACTION_MANAGE_OVERLAY_PERMISSION))
@@ -247,6 +261,10 @@ class MainActivity : Activity() {
         val battery = Permissions.unrestrictedBattery(this)
         button(R.id.battery_button, battery, R.string.battery_allow, R.string.battery_allowed)
 
+        visible(R.id.unused_group, Build.VERSION.SDK_INT >= 30)
+        val paused = Permissions.mayBePaused(this)
+        button(R.id.unused_button, !paused, R.string.unused_allow, R.string.unused_allowed)
+
         v<TextView>(R.id.status).text = statusText()
         val ip = address()
         v<TextView>(R.id.address).text =
@@ -258,6 +276,8 @@ class MainActivity : Activity() {
         visible(R.id.copy_onvif, s.onvif)
 
         val hints = listOfNotNull(
+            getString(R.string.hint_camera).takeIf { !camera },
+            getString(R.string.hint_unused).takeIf { paused },
             getString(R.string.hint_battery).takeIf { !battery },
             getString(R.string.hint_notifications).takeIf { !Permissions.notifications(this) },
             getString(R.string.hint_overlay).takeIf { s.selfReopen && !SystemSettings.canDrawOverlays(this) },
@@ -309,35 +329,53 @@ class MainActivity : Activity() {
 
     // Preview
 
+    private var preview: TextureView? = null
+
+    /** The view exists only while it shows something: removing it ends the output. */
     private fun showPreview(on: Boolean) {
-        val view = v<TextureView>(R.id.preview)
+        val frame = v<FrameLayout>(R.id.preview_frame)
+        frame.removeAllViews()
+        preview = null
         val engine = Live.engine
-        if (on && engine != null) {
-            val d = engine.pictureDim?.turned(engine.currentRotation) ?: return
-            val width = v<View>(R.id.column).width - 2 * resources.displayMetrics.density.times(32).toInt()
+        val d = engine?.pictureDim?.turned(engine.currentRotation)
+        if (on && d != null) {
+            val width = v<View>(R.id.column).width - (64 * resources.displayMetrics.density).toInt()
             val limit = resources.displayMetrics.heightPixels * 6 / 10
             val scale = minOf(width.toFloat() / d.width, limit.toFloat() / d.height)
-            view.layoutParams = view.layoutParams.apply {
-                this.width = (d.width * scale).toInt()
-                height = (d.height * scale).toInt()
+            preview = TextureView(this).also {
+                it.contentDescription = getString(R.string.preview_description)
+                it.surfaceTextureListener = previewListener
+                frame.addView(it, (d.width * scale).toInt(), (d.height * scale).toInt())
             }
         }
-        // Hiding the view destroys its texture, which ends the output.
-        view.visibility = if (on && engine != null) View.VISIBLE else View.GONE
-        if (!on && view.isAvailable) engine?.setPreview(null, Picture.Dim(0, 0))
-        v<Button>(R.id.preview_button).setText(if (on) R.string.preview_hide else R.string.preview_show)
+        v<Button>(R.id.preview_button).setText(if (preview != null) R.string.preview_hide else R.string.preview_show)
+    }
+
+    /** The engine that draws into the preview. */
+    private var previewEngine: CameraEngine? = null
+
+    /** New settings bring a new engine, which knows nothing of the preview. */
+    private fun reattachPreview() {
+        val engine = Live.engine
+        if (preview == null || engine?.pictureDim == null || engine === previewEngine) return
+        // A new texture, since the old engine may still hold this one.
+        showPreview(true)
     }
 
     private val previewListener = object : TextureView.SurfaceTextureListener {
         override fun onSurfaceTextureAvailable(t: SurfaceTexture, w: Int, h: Int) {
-            Live.engine?.setPreview(t, Picture.Dim(w, h))
+            previewEngine = Live.engine
+            previewEngine?.setPreview(t, Picture.Dim(w, h))
         }
 
         override fun onSurfaceTextureSizeChanged(t: SurfaceTexture, w: Int, h: Int) = onSurfaceTextureAvailable(t, w, h)
 
+        /** False: the engine releases the texture when it has stopped drawing. */
         override fun onSurfaceTextureDestroyed(t: SurfaceTexture): Boolean {
-            Live.engine?.setPreview(null, Picture.Dim(0, 0))
-            return true
+            val engine = previewEngine ?: return true
+            previewEngine = null
+            engine.endPreview()
+            return false
         }
 
         override fun onSurfaceTextureUpdated(t: SurfaceTexture) = Unit

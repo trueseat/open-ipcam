@@ -12,9 +12,9 @@ import android.os.Build
 
 object Notices {
     const val SERVICE_ID = 1
-    private const val TAP_ID = 2
+    private const val ACTION_ID = 2
     private const val SERVICE_CHANNEL = "service"
-    private const val TAP_CHANNEL = "resume"
+    private const val ACTION_CHANNEL = "resume"
 
     private fun manager(c: Context) = c.getSystemService(NotificationManager::class.java)
 
@@ -24,7 +24,7 @@ object Notices {
         )
         quiet.setShowBadge(false)
         val loud = NotificationChannel(
-            TAP_CHANNEL, c.getString(R.string.channel_resume), NotificationManager.IMPORTANCE_HIGH,
+            ACTION_CHANNEL, c.getString(R.string.channel_resume), NotificationManager.IMPORTANCE_HIGH,
         )
         manager(c).createNotificationChannels(listOf(quiet, loud))
     }
@@ -52,16 +52,23 @@ object Notices {
     }
 
     /** One tap opens an activity for a moment, which is what gives the camera back. */
-    fun askForTap(c: Context) {
+    fun askForTap(c: Context) = ask(c, R.string.resume_title, R.string.resume_text, ResumeActivity::class.java, 3)
+
+    fun askForPermission(c: Context) =
+        ask(c, R.string.permission_title, R.string.permission_text, MainActivity::class.java, 4)
+
+    fun cameraStuck(c: Context) = ask(c, R.string.stuck_title, R.string.stuck_text, MainActivity::class.java, 4)
+
+    private fun ask(c: Context, title: Int, text: Int, target: Class<out Activity>, code: Int) {
         createChannels(c)
         manager(c).notify(
-            TAP_ID,
-            Notification.Builder(c, TAP_CHANNEL)
+            ACTION_ID,
+            Notification.Builder(c, ACTION_CHANNEL)
                 .setSmallIcon(R.drawable.ic_camera)
-                .setContentTitle(c.getString(R.string.resume_title))
-                .setContentText(c.getString(R.string.resume_text))
-                .setStyle(Notification.BigTextStyle().bigText(c.getString(R.string.resume_text)))
-                .setContentIntent(open(c, ResumeActivity::class.java, 3))
+                .setContentTitle(c.getString(title))
+                .setContentText(c.getString(text))
+                .setStyle(Notification.BigTextStyle().bigText(c.getString(text)))
+                .setContentIntent(open(c, target, code))
                 .setCategory(Notification.CATEGORY_ERROR)
                 .setOnlyAlertOnce(true)
                 .setAutoCancel(true)
@@ -69,5 +76,5 @@ object Notices {
         )
     }
 
-    fun tapDone(c: Context) = manager(c).cancel(TAP_ID)
+    fun actionDone(c: Context) = manager(c).cancel(ACTION_ID)
 }

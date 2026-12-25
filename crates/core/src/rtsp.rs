@@ -55,6 +55,7 @@ pub async fn handle(app: Arc<App>, stream: TcpStream, peer: SocketAddr) -> io::R
         session: None,
         tracks: [None, None],
         playing: false,
+        sending: false,
         last_active: Instant::now(),
         need_keyframe: true,
         keyframe_asked: None,
@@ -116,6 +117,8 @@ struct Conn {
     session: Option<String>,
     tracks: [Option<Track>; 2],
     playing: bool,
+    /// Media went out since PLAY; from then on reports do so regularly.
+    sending: bool,
     last_active: Instant,
     need_keyframe: bool,
     keyframe_asked: Option<Instant>,
@@ -181,10 +184,11 @@ impl Conn {
     }
 
     /// `None` while interleaved media flows: there, a dead client shows as a
-    /// write that does not finish.
+    /// write that fails or does not finish. Until the first write, for instance
+    /// while the camera delivers nothing, only the client can show it is alive.
     fn deadline(&self) -> Option<Instant> {
         let tcp = self.tracks.iter().flatten().all(|t| matches!(t.link, Link::Tcp(..)));
-        match (&self.session, self.playing && tcp) {
+        match (&self.session, self.playing && self.sending && tcp) {
             (_, true) => None,
             (Some(_), _) => Some(self.last_active + SESSION_GRACE),
             (None, _) => Some(self.last_active + IDLE_TIMEOUT),
@@ -508,6 +512,7 @@ impl Conn {
                 a.rewind();
             }
             self.playing = true;
+            self.sending = false;
             self.need_keyframe = true;
             self.clock = None;
         }
@@ -590,6 +595,7 @@ impl Conn {
             return Ok(true);
         }
         track.send(&mut self.stream, report.as_deref(), &out).await?;
+        self.sending = true;
         Ok(true)
     }
 
