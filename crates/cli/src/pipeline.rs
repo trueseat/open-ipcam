@@ -74,11 +74,23 @@ enum H264Source {
     Separate,
 }
 
-fn choose_h264(mode: H264Mode, rotation: u32, camera: &CameraH264) -> H264Source {
-    let software = cfg!(feature = "h264");
+/// Whether the software encoder can be used; if not, what to tell the user.
+fn software_encoder(mode: H264Mode) -> Result<(), Option<String>> {
+    if matches!(mode, H264Mode::Off | H264Mode::Camera) {
+        return Err(None);
+    }
+    #[cfg(feature = "h264")]
+    return crate::codec::load().map(drop).map_err(|e| Some(e.to_string()));
+    #[cfg(not(feature = "h264"))]
+    Err(None)
+}
+
+/// `software`: whether there is an encoder to fall back on.
+fn choose_h264(mode: H264Mode, rotation: u32, camera: &CameraH264, software: bool) -> H264Source {
     match (mode, camera) {
         (H264Mode::Off, _) => H264Source::None,
-        (H264Mode::Software, _) => H264Source::Software,
+        (H264Mode::Software, _) if software => H264Source::Software,
+        (H264Mode::Software, _) => H264Source::None,
         (H264Mode::Auto, _) if rotation != 0 && software => H264Source::Software,
         (H264Mode::Auto, _) if rotation != 0 => H264Source::None,
         (_, CameraH264::Separate(_)) => H264Source::Separate,
@@ -91,7 +103,8 @@ fn choose_h264(mode: H264Mode, rotation: u32, camera: &CameraH264) -> H264Source
 /// Runs until `shared.stop`; never gives up on the camera.
 pub fn run(shared: &Arc<Shared>) {
     // Until the camera has shown what it can do itself.
-    let expected = choose_h264(shared.camera.h264, shared.camera.rotation, &CameraH264::None);
+    let software = software_encoder(shared.camera.h264).is_ok();
+    let expected = choose_h264(shared.camera.h264, shared.camera.rotation, &CameraH264::None, software);
     shared.hub.set_encoders(expected != H264Source::None, false);
     let mut p = Pipeline::new(shared.clone());
     let mut demand = shared.hub.demand();
@@ -269,10 +282,14 @@ impl Pipeline {
         shared.controls.camera_opened(&shared.state, self.encodes_jpeg(info.jpeg));
 
         let camera_h264 = source::camera_h264(cam);
-        self.h264 = choose_h264(cam.h264, cam.rotation, &camera_h264);
+        let software = software_encoder(cam.h264);
+        self.h264 = choose_h264(cam.h264, cam.rotation, &camera_h264, software.is_ok());
         shared.hub.set_encoders(self.h264 != H264Source::None, false);
         match self.h264 {
-            H264Source::None => tracing::info!("no H.264 stream; JPEG only"),
+            H264Source::None => match software {
+                Err(Some(why)) => tracing::warn!("{why}"),
+                _ => tracing::info!("no H.264 stream; JPEG only"),
+            },
             H264Source::Software => {
                 tracing::info!("H.264 from the software encoder");
                 self.prime_encoder(&info);
@@ -533,13 +550,15 @@ mod tests {
     #[test]
     fn h264_choice() {
         let separate = CameraH264::Separate("/dev/video2".into());
-        let soft = if cfg!(feature = "h264") { H264Source::Software } else { H264Source::None };
-        assert_eq!(choose_h264(H264Mode::Auto, 0, &separate), H264Source::Separate);
+        let choose_h264 = |m, r, c: &_| (choose_h264(m, r, c, true), choose_h264(m, r, c, false));
+        let both = |s| (s, s);
+        let soft = (H264Source::Software, H264Source::None);
+        assert_eq!(choose_h264(H264Mode::Auto, 0, &separate), both(H264Source::Separate));
         assert_eq!(choose_h264(H264Mode::Auto, 90, &separate), soft);
         assert_eq!(choose_h264(H264Mode::Auto, 0, &CameraH264::None), soft);
-        assert_eq!(choose_h264(H264Mode::Camera, 0, &CameraH264::Shared), H264Source::Shared);
-        assert_eq!(choose_h264(H264Mode::Camera, 0, &CameraH264::None), H264Source::None);
-        assert_eq!(choose_h264(H264Mode::Off, 0, &separate), H264Source::None);
+        assert_eq!(choose_h264(H264Mode::Camera, 0, &CameraH264::Shared), both(H264Source::Shared));
+        assert_eq!(choose_h264(H264Mode::Camera, 0, &CameraH264::None), both(H264Source::None));
+        assert_eq!(choose_h264(H264Mode::Off, 0, &separate), both(H264Source::None));
     }
 
     #[test]

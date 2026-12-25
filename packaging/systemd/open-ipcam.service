@@ -11,7 +11,8 @@ Restart=on-failure
 RestartSec=5
 
 DynamicUser=yes
-# /var/lib/open-ipcam: configuration and, if enabled there, recordings.
+# /var/lib/open-ipcam: configuration, the H.264 codec after
+# `sudo open-ipcam get-codec`, and, if enabled there, recordings.
 StateDirectory=open-ipcam
 StateDirectoryMode=0700
 UMask=0077

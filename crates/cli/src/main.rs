@@ -3,6 +3,8 @@
 
 #[cfg(feature = "audio")]
 mod audio;
+#[cfg(feature = "h264")]
+mod codec;
 mod device;
 #[cfg(feature = "h264")]
 mod h264;
@@ -31,6 +33,7 @@ Commands:
   run           Serve the camera (default); writes a configuration if there is none
   init          Write a configuration with a new password, and show it
   list-cameras  Show cameras and their picture formats
+  get-codec     Download Cisco's H.264 encoder, after showing its licence
   check         Check the configuration, the port and the camera
 
 Options:
@@ -38,6 +41,7 @@ Options:
       --camera <CAMERA>  auto, test, a device path or an index
       --width <N>  --height <N>  --fps <N>  --rotation <DEGREES>
       --bind <ADDRESS>  --port <N>
+      --yes              get-codec: accept the licence without asking
   -v, --verbose          More log output; twice for even more
   -h, --help
   -V, --version
@@ -55,6 +59,7 @@ struct Args {
     rotation: Option<u32>,
     bind: Option<String>,
     port: Option<u16>,
+    yes: bool,
     verbose: u8,
 }
 
@@ -73,6 +78,7 @@ impl Args {
                 Long("rotation") => a.rotation = Some(p.value()?.parse()?),
                 Long("bind") => a.bind = Some(p.value()?.string()?),
                 Long("port") => a.port = Some(p.value()?.parse()?),
+                Long("yes") => a.yes = true,
                 Short('v') | Long("verbose") => a.verbose = a.verbose.saturating_add(1),
                 Short('h') | Long("help") => {
                     println!("{HELP}");
@@ -135,6 +141,7 @@ fn main() -> ExitCode {
         "run" => run(&args),
         "init" => init(&args).map(|()| println!("Start the camera with: open-ipcam")),
         "list-cameras" => list_cameras(),
+        "get-codec" => get_codec(args.yes),
         "check" => check(&args),
         other => Err(format!("unknown command {other}; see open-ipcam --help")),
     };
@@ -154,7 +161,32 @@ fn init(args: &Args) -> Result<(), String> {
     s.validate()?;
     s.create(&path)?;
     println!("Wrote {}\nUser: {}\nPassword: {}", path.display(), s.server.username, s.server.password);
+    #[cfg(feature = "h264")]
+    if matches!(s.camera.h264, settings::H264Mode::Auto | settings::H264Mode::Software)
+        && let Err(e @ codec::Problem::Missing) = codec::load()
+    {
+        println!("Note: {e}");
+    }
     Ok(())
+}
+
+fn get_codec(_yes: bool) -> Result<(), String> {
+    #[cfg(feature = "h264")]
+    return codec::get(_yes);
+    #[cfg(not(feature = "h264"))]
+    Err("this build cannot use an H.264 codec".into())
+}
+
+fn describe_h264(mode: settings::H264Mode) -> String {
+    match mode {
+        settings::H264Mode::Off => return "off".into(),
+        settings::H264Mode::Camera => return "only from the camera".into(),
+        settings::H264Mode::Auto | settings::H264Mode::Software => {}
+    }
+    #[cfg(feature = "h264")]
+    return codec::load().map_or_else(|e| e.to_string(), |_| format!("ready; {}", codec::ATTRIBUTION));
+    #[cfg(not(feature = "h264"))]
+    "no software encoder in this build".into()
 }
 
 fn list_cameras() -> Result<(), String> {
@@ -180,6 +212,7 @@ fn check(args: &Args) -> Result<(), String> {
     if s.camera.audio && !cfg!(feature = "audio") {
         println!("Audio: not in this build");
     }
+    println!("H.264 encoder: {}", describe_h264(s.camera.h264));
     let addr = format!("{}:{}", s.server.bind, s.server.port);
     std::net::TcpListener::bind(&addr).map_err(|e| format!("address {addr}: {e}"))?;
     println!("Address: {addr} is free");

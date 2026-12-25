@@ -15,8 +15,9 @@ pub enum PixelFormat {
     Nv12,
 }
 
+/// Written as true (`Auto`), false (`Off`) or a name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(try_from = "Switch")]
 pub enum H264Mode {
     /// The camera's own encoder on a separate video node, else software, else
     /// the camera's encoder on the same node.
@@ -24,6 +25,30 @@ pub enum H264Mode {
     Camera,
     Software,
     Off,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "h264 must be true, false, \"camera\" or \"software\"")]
+enum Switch {
+    On(bool),
+    Named(String),
+}
+
+impl TryFrom<Switch> for H264Mode {
+    type Error = &'static str;
+    fn try_from(s: Switch) -> Result<Self, Self::Error> {
+        Ok(match s {
+            Switch::On(true) => Self::Auto,
+            Switch::On(false) => Self::Off,
+            Switch::Named(n) => match n.as_str() {
+                "auto" => Self::Auto,
+                "camera" => Self::Camera,
+                "software" => Self::Software,
+                "off" => Self::Off,
+                _ => return Err("h264 must be true, false, \"camera\" or \"software\""),
+            },
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -83,7 +108,7 @@ impl CameraConfig {
             return Err("camera bitrate_kbps must be at most 100000".into());
         }
         if self.h264 == H264Mode::Software && !cfg!(feature = "h264") {
-            return Err("this build has no software H.264 encoder; set h264 to \"auto\" or \"off\"".into());
+            return Err("this build has no software H.264 encoder; set h264 to true or false".into());
         }
         if self.h264 == H264Mode::Camera && self.rotation != 0 {
             return Err("the camera's own H.264 stream cannot be rotated".into());
@@ -141,10 +166,10 @@ impl Settings {
             PixelFormat::Nv12 => "nv12",
         };
         let h264 = match c.h264 {
-            H264Mode::Auto => "auto",
-            H264Mode::Camera => "camera",
-            H264Mode::Software => "software",
-            H264Mode::Off => "off",
+            H264Mode::Auto => "true",
+            H264Mode::Camera => "\"camera\"",
+            H264Mode::Software => "\"software\"",
+            H264Mode::Off => "false",
         };
         let recordings = match &s.recordings_dir {
             Some(d) => format!("recordings_dir = {}", q(&d.to_string_lossy())),
@@ -188,8 +213,10 @@ quality = {quality}
 rotation = {rotation}
 # What to ask the camera for: "auto", "mjpeg", "yuyv" or "nv12".
 format = "{format}"
-# "auto", "camera" (its own encoder), "software" or "off".
-h264 = "{h264}"
+# H.264 video: true, false, or only from "camera" (its own encoder) or "software".
+# The software encoder is a separate download, `open-ipcam get-codec`:
+# OpenH264 Video Codec provided by Cisco Systems, Inc.
+h264 = {h264}
 # H.264 bit rate; 0 = choose from the picture size.
 bitrate_kbps = {bitrate}
 # Microphone; needs a build with the "audio" feature.
@@ -248,11 +275,35 @@ pub fn default_path() -> PathBuf {
     base.unwrap_or_default().join("open-ipcam").join("config.toml")
 }
 
-fn is_root() -> bool {
-    #[cfg(target_os = "linux")]
+/// Where downloaded files belong: always an absolute path that only this user,
+/// or root for a service, writes to.
+#[cfg_attr(any(feature = "source-h264", not(feature = "cisco-h264")), allow(dead_code))]
+pub fn data_dir() -> Option<PathBuf> {
+    // From systemd's StateDirectory=; the same place that root uses by hand.
+    let state = std::env::var_os("STATE_DIRECTORY")
+        .and_then(|v| std::env::split_paths(&v).next())
+        .filter(|p| cfg!(target_os = "linux") && p.is_absolute());
+    if state.is_some() {
+        return state;
+    }
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from).filter(|p| p.is_absolute());
+    let base = if cfg!(windows) {
+        env("LOCALAPPDATA")
+    } else if cfg!(target_os = "macos") {
+        env("HOME").map(|h| h.join("Library/Application Support"))
+    } else if is_root() {
+        Some("/var/lib".into())
+    } else {
+        env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local/share")))
+    };
+    base.map(|b| b.join("open-ipcam"))
+}
+
+pub fn is_root() -> bool {
+    #[cfg(unix)]
     // SAFETY: geteuid has no preconditions and cannot fail.
     return unsafe { libc::geteuid() } == 0;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     false
 }
 
@@ -305,6 +356,17 @@ mod tests {
         assert!(Settings::parse("[camera]\nwdith = 1").unwrap_err().contains("wdith"));
         assert!(Settings::parse("[camera]\nrotation = 45").unwrap().validate().is_err());
         assert!(Settings::parse("").unwrap().validate().is_ok());
+        assert!(Settings::parse("[camera]\nh264 = 3").unwrap_err().contains("h264 must be"));
+        assert!(Settings::parse("[camera]\nh264 = \"x\"").unwrap_err().contains("h264 must be"));
+    }
+
+    #[test]
+    fn h264_is_a_switch_or_a_name() {
+        let h264 = |v: &str| Settings::parse(&format!("[camera]\nh264 = {v}")).unwrap().camera.h264;
+        assert_eq!(h264("true"), H264Mode::Auto);
+        assert_eq!(h264("false"), H264Mode::Off);
+        assert_eq!(h264("\"camera\""), H264Mode::Camera);
+        assert_eq!(h264("\"off\""), H264Mode::Off);
     }
 
     #[cfg(unix)]

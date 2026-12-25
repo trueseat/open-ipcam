@@ -6,23 +6,24 @@ check, but neither has been run with a camera yet.
 
 ## Build
 
-You need Rust, a C++ compiler, and on x86 preferably `nasm`, which makes the H.264
-encoder faster.
+You need Rust and a C compiler.
 
     cargo build --release -p open-ipcam
 
 | Feature | Default | Gives |
 |---|---|---|
-| `h264` | on | Software H.264 encoder ([OpenH264](https://github.com/cisco/openh264), BSD, built from source) |
+| `cisco-h264` | on | H.264 with Cisco's library, a separate download (see below) |
+| `source-h264` | off | H.264 encoder compiled in from [OpenH264](https://github.com/cisco/openh264) source. Needs a C++ compiler, on x86 preferably also `nasm` |
 | `decode` | on | JPEG decoder: motion detection, rotation and H.264 with webcams that deliver JPEG |
 | `audio` | off | Microphone, uncompressed. Linux also needs `libasound2-dev` |
 
-Whoever distributes programs that contain an H.264 encoder may need a patent licence
-in some countries; Cisco's covers only the binaries that Cisco itself provides.
+Do not pass on programs built with `source-h264` without looking into H.264 patents:
+Cisco's licence covers only the library that Cisco itself provides.
 
 ## Start
 
     open-ipcam init            # writes the configuration, shows the password
+    open-ipcam get-codec       # optional: H.264, see below
     open-ipcam list-cameras
     open-ipcam check           # configuration, port and one real picture
     open-ipcam
@@ -41,6 +42,49 @@ Run one `open-ipcam` per camera, each with its own configuration and port.
 Allow TCP 8080 and UDP 3702 (discovery) in the firewall. macOS asks for camera
 permission for the terminal or program that starts `open-ipcam`.
 
+## H.264
+
+The program contains no H.264 encoder. Without one it sends MJPEG, unless the webcam
+delivers H.264 itself. ONVIF live video in Home Assistant needs H.264.
+
+    open-ipcam get-codec
+
+shows Cisco's licence, asks, and then downloads **OpenH264 Video Codec provided by
+Cisco Systems, Inc.** from `ciscobinary.openh264.org`. Nothing is downloaded without
+this command. `--yes` accepts the licence without the question.
+
+- Systems: Linux (glibc) x86_64 and arm64, Windows x86_64, macOS arm64 and x86_64.
+- Off and on: `h264 = false` or `h264 = true` in the `[camera]` section, then restart.
+- `open-ipcam check` shows whether it is ready.
+- The file must be exactly the one that this version of `open-ipcam` knows by its
+  SHA-256. That is checked after the download and each time before it is loaded.
+
+| System | Folder |
+|---|---|
+| Linux | `~/.local/share/open-ipcam`; root and the service: `/var/lib/open-ipcam` |
+| macOS | `~/Library/Application Support/open-ipcam` |
+| Windows | `%LOCALAPPDATA%\open-ipcam` |
+
+Cisco pays the MPEG LA patent fees for its library under these conditions, quoted from
+the [licence](https://www.openh264.org/BINARY_LICENSE.txt):
+
+> - The Cisco-provided binary is separately downloaded to an end user's device, and not
+>   integrated into or combined with third party software prior to being downloaded to
+>   the end user's device;
+> - The end user must have the ability to control (e.g., to enable, disable, or
+>   re-enable) the use of the Cisco-provided binary;
+> - Third party software, in the location where end users can control the use of the
+>   Cisco-provided binary, must display the following text: "OpenH264 Video Codec
+>   provided by Cisco Systems, Inc."
+> - Any third-party software that makes use of the Cisco-provided binary must reproduce
+>   all of the above text, as well as this last condition, in the EULA and/or in another
+>   location where licensing information is to be presented to the end user.
+
+The patent licence is for personal use and other uses without remuneration; read the
+[whole text](../crates/cli/src/codec/BINARY_LICENSE.txt), which `get-codec` also shows,
+before using it in a business. So do not bundle the library with `open-ipcam` or offer
+it from your own server.
+
 ## As a Linux service
 
     sudo install -m755 target/release/open-ipcam /usr/local/bin/
@@ -48,6 +92,7 @@ permission for the terminal or program that starts `open-ipcam`.
     sudo systemctl daemon-reload
     sudo systemctl enable --now open-ipcam
     sudo grep -E 'username|password' /var/lib/open-ipcam/config.toml
+    sudo open-ipcam get-codec && sudo systemctl restart open-ipcam    # optional: H.264
 
 After changing that file: `sudo systemctl restart open-ipcam`. Recordings must stay
 below `/var/lib/open-ipcam`, unless you add a `ReadWritePaths=` line to the unit.

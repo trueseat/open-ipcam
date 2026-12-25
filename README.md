@@ -10,7 +10,7 @@ cloud, no Google Play services.
 | | Android 8+ | PC | Router |
 |---|---|---|---|
 | Camera | built in | USB webcam | USB webcam |
-| ONVIF live video in Home Assistant | yes | yes | only if the webcam delivers H.264 |
+| ONVIF live video in Home Assistant | yes | yes, after `open-ipcam get-codec` | only if the webcam delivers H.264 |
 | MJPEG and snapshots | yes | yes | yes |
 | Motion detection | yes | yes | in builds with `decode` |
 | Sound | yes | optional | no |

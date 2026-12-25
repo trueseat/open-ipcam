@@ -3,7 +3,7 @@ use crate::image::I420;
 use bytes::Bytes;
 use ipcam_core::media::{H264Frame, H264Params};
 use openh264::{
-    OpenH264API, Timestamp,
+    Timestamp,
     encoder::{
         BitRate, Complexity, Encoder as Inner, EncoderConfig, FrameRate, Profile, RateControlMode, UsageType,
         VuiConfig,
@@ -37,7 +37,8 @@ impl Encoder {
             .skip_frames(false)
             .scene_change_detect(false)
             .vui(VuiConfig::bt601());
-        let inner = Inner::with_api_config(OpenH264API::from_source(), config).map_err(|e| e.to_string())?;
+        let inner = Inner::with_api_config(crate::codec::load().map_err(|e| e.to_string())?, config)
+            .map_err(|e| e.to_string())?;
         Ok(Self { inner, limited: I420::default(), size: (width, height), last_key: None })
     }
 
@@ -131,6 +132,7 @@ impl YUVSource for Limited<'_> {
 mod tests {
     use super::*;
 
+    #[cfg_attr(not(feature = "source-h264"), ignore = "needs the codec: open-ipcam get-codec")]
     #[test]
     fn first_and_requested_frames_are_keyframes() {
         let mut p = I420::default();

@@ -40,19 +40,37 @@ jobs:
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
-  # PC builds contain an H.264 encoder. They are only checked, not offered for
-  # download, until the patent question in docs/pc.md is settled.
+  # These programs must not contain an H.264 encoder: users download it from
+  # Cisco with `open-ipcam get-codec` (docs/pc.md).
   desktop:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          # Not the latest, so that the program also starts on older systems.
+          - { os: ubuntu-22.04, name: open-ipcam-linux-x86_64, file: open-ipcam }
+          - { os: windows-latest, name: open-ipcam-windows-x86_64, file: open-ipcam.exe }
+          - { os: macos-latest, name: open-ipcam-macos-arm64, file: open-ipcam }
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install 1.97.0 --profile minimal && rustup default 1.97.0
       - run: cargo build --locked --release -p open-ipcam
+      - name: No encoder inside
+        run: |
+          tree=$(cargo tree --locked -p open-ipcam -e features,normal,build -i openh264-sys2)
+          if grep 'feature "source"' <<<"$tree"; then exit 1; fi
+          # Class names and messages that every build of the encoder contains.
+          if grep -aE 'WelsH264SVCEncoder|WelsEnc|\[OpenH264\] this' target/release/${{ matrix.file }}; then exit 1; fi
       - run: cargo test --locked --release -p open-ipcam
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: target/release/${{ matrix.file }}
+          if-no-files-found: error
 
   router:
     runs-on: ubuntu-latest
