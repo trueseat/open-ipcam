@@ -81,6 +81,7 @@ class MainActivity : Activity() {
             }
         }
         v<Switch>(R.id.more).setOnCheckedChangeListener { _, on -> visible(R.id.more_group, on) }
+        v<Switch>(R.id.tls_only).setOnCheckedChangeListener { _, on -> v<View>(R.id.onvif).isEnabled = !on }
         // onClick rather than onChange: only when the user does it, not on restore.
         v<Switch>(R.id.reopen).setOnClickListener {
             if (v<Switch>(R.id.reopen).isChecked && !SystemSettings.canDrawOverlays(this)) askOverlay()
@@ -91,6 +92,7 @@ class MainActivity : Activity() {
             show()
         }
         v<View>(R.id.preview_button).setOnClickListener { showPreview(preview == null) }
+        v<View>(R.id.copy_own).setOnClickListener { copy(R.id.ha_own) }
         v<View>(R.id.copy_ipwebcam).setOnClickListener { copy(R.id.ha_ipwebcam) }
         v<View>(R.id.copy_onvif).setOnClickListener { copy(R.id.ha_onvif) }
     }
@@ -161,6 +163,8 @@ class MainActivity : Activity() {
         v<Switch>(R.id.boot).isChecked = s.startOnBoot
         v<Switch>(R.id.reopen).isChecked = s.selfReopen
         v<Switch>(R.id.onvif).isChecked = s.onvif
+        v<Switch>(R.id.tls_only).isChecked = s.tlsOnly
+        v<View>(R.id.onvif).isEnabled = !s.tlsOnly
         v<Switch>(R.id.record).isChecked = s.recordOnMotion
         choices(R.id.lens, listOf(R.string.lens_back, R.string.lens_front).map(::getString), if (prefs.frontCamera) 1 else 0)
         choices(R.id.resolution, heights.map { "$it" }, heights.indexOf(s.height))
@@ -187,6 +191,7 @@ class MainActivity : Activity() {
         startOnBoot = v<Switch>(R.id.boot).isChecked,
         selfReopen = v<Switch>(R.id.reopen).isChecked,
         onvif = v<Switch>(R.id.onvif).isChecked,
+        tlsOnly = v<Switch>(R.id.tls_only).isChecked,
         recordOnMotion = v<Switch>(R.id.record).isChecked,
         height = heights[v<Spinner>(R.id.resolution).selectedItemPosition],
         fps = rates[v<Spinner>(R.id.fps).selectedItemPosition],
@@ -317,12 +322,17 @@ class MainActivity : Activity() {
         v<TextView>(R.id.status).text = statusText()
         val ip = address()
         v<TextView>(R.id.address).text =
-            if (ip == null) getString(R.string.no_address) else getString(R.string.address, "http://$ip:${s.port}/")
+            if (ip == null) getString(R.string.no_address)
+            else getString(R.string.address, "${if (s.tlsOnly) "https" else "http"}://$ip:${s.port}/")
+        val fingerprint = Live.fingerprint?.takeIf { s.tlsOnly }
+        v<TextView>(R.id.fingerprint).text = fingerprint?.let { getString(R.string.fingerprint, it) }
+        visible(R.id.fingerprint, fingerprint != null)
         val host = ip ?: "?"
+        v<TextView>(R.id.ha_own).text = getString(R.string.ha_own, host, s.port, s.username, s.password)
         v<TextView>(R.id.ha_ipwebcam).text = getString(R.string.ha_ipwebcam, host, s.port, s.username, s.password)
         v<TextView>(R.id.ha_onvif).text = getString(R.string.ha_onvif, host, s.port, s.username, s.password)
-        visible(R.id.ha_onvif, s.onvif)
-        visible(R.id.copy_onvif, s.onvif)
+        for (id in listOf(R.id.ha_ipwebcam, R.id.copy_ipwebcam)) visible(id, !s.tlsOnly)
+        for (id in listOf(R.id.ha_onvif, R.id.copy_onvif)) visible(id, s.onvif && !s.tlsOnly)
 
         val hints = listOfNotNull(
             getString(R.string.hint_camera).takeIf { !camera },

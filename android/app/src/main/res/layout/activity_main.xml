@@ -41,6 +41,11 @@
                 android:textIsSelectable="true" />
 
             <TextView
+                android:id="@+id/fingerprint"
+                style="@style/Body"
+                android:textIsSelectable="true" />
+
+            <TextView
                 android:id="@+id/hints"
                 style="@style/Warning" />
 
@@ -83,6 +88,17 @@
             <TextView
                 style="@style/Body"
                 android:text="@string/ha_intro" />
+
+            <TextView
+                android:id="@+id/ha_own"
+                style="@style/Body"
+                android:layout_marginTop="16dp"
+                android:textIsSelectable="true" />
+
+            <Button
+                android:id="@+id/copy_own"
+                style="@style/Button.Quiet"
+                android:text="@string/copy" />
 
             <TextView
                 android:id="@+id/ha_ipwebcam"
@@ -277,6 +293,15 @@
                 <Spinner
                     android:id="@+id/rotation"
                     style="@style/Choice" />
+
+                <Switch
+                    android:id="@+id/tls_only"
+                    style="@style/Toggle"
+                    android:text="@string/tls_only" />
+
+                <TextView
+                    style="@style/Body"
+                    android:text="@string/tls_only_explain" />
 
                 <Switch
                     android:id="@+id/onvif"

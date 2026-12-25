@@ -31,6 +31,7 @@ async fn guessing_is_braked_across_protocols() {
         device: Arc::new(Nothing),
         recorder,
         onvif: Onvif::new(),
+        tls: None,
         logins: Default::default(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

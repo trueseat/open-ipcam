@@ -153,6 +153,9 @@ impl Settings {
         s.server.username = "admin".into();
         s.server.password = random_password()?;
         s.server.device_id = random_uuid()?;
+        if cfg!(feature = "tls") {
+            s.server.tls_dir = data_dir().map(|d| d.join("tls"));
+        }
         Ok(s)
     }
 
@@ -175,6 +178,10 @@ impl Settings {
             Some(d) => format!("recordings_dir = {}", q(&d.to_string_lossy())),
             None => "#recordings_dir = \"/var/lib/open-ipcam/recordings\"".into(),
         };
+        let tls = match &s.tls_dir {
+            Some(d) => format!("tls_dir = {}", q(&d.to_string_lossy())),
+            None => "#tls_dir = \"/var/lib/open-ipcam/tls\"".into(),
+        };
         format!(
             r#"# open-ipcam configuration. Check it with: open-ipcam check
 name = {name}
@@ -194,6 +201,12 @@ password = {password}
 onvif = {onvif}
 # Identity of this camera; keep it, or Home Assistant sees a new one.
 device_id = {device_id}
+
+# Encryption: the directory for the camera's certificate, which it makes itself.
+# The Open IPCam integration of Home Assistant checks it with the password.
+{tls}
+# true refuses everything unencrypted, including ONVIF.
+tls_only = {tls_only}
 
 # Without a directory, recording is off.
 {recordings}
@@ -231,6 +244,7 @@ motion_detect = {motion}
             username = q(&s.username),
             password = q(&s.password),
             onvif = s.onvif,
+            tls_only = s.tls_only,
             device_id = q(&s.device_id),
             max_mb = s.recordings_max_mb,
             on_motion = s.record_on_motion,

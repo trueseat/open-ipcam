@@ -26,7 +26,7 @@ const MAX_REQUESTS_PER_SECOND: u32 = 10;
 /// Answers WS-Discovery probes on UDP 3702 until shutdown. The caller logs the error;
 /// everything but discovery works without the port.
 pub async fn discovery(app: Arc<App>, mut shutdown: watch::Receiver<bool>) -> io::Result<()> {
-    if !app.config.onvif || *shutdown.borrow() {
+    if !app.config.onvif_enabled() || *shutdown.borrow() {
         return Ok(());
     }
     let socket = bind().map_err(|e| {

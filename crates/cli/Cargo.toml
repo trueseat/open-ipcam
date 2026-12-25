@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Network camera server for PCs and routers"
 
 [features]
-default = ["cisco-h264", "decode"]
+default = ["cisco-h264", "decode", "tls"]
 # H.264 with Cisco's OpenH264 library, which `open-ipcam get-codec` downloads to
 # the user's machine. The program itself then contains no encoder.
 cisco-h264 = ["h264", "openh264/libloading", "dep:bzip2", "dep:rustls", "dep:sha2", "dep:ureq"]
@@ -18,6 +18,8 @@ source-h264 = ["h264", "openh264/source"]
 h264 = ["dep:openh264", "decode"]
 # JPEG decoder: motion detection, rotation and H.264 from MJPEG-only cameras.
 decode = ["dep:zune-jpeg"]
+# Encrypted connections, for the Open IPCam integration of Home Assistant.
+tls = ["ipcam-core/tls"]
 # Microphone through the system sound API.
 audio = ["dep:cpal"]
 

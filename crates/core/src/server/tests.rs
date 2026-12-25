@@ -71,6 +71,7 @@ async fn start_with(config: Config, limits: Limits) -> Server {
     state.set_sensor("broken", "", f64::NAN);
     let device = Arc::new(FakeDevice::default());
     let recorder = Recorder::new(&config, hub.clone(), state.clone());
+    let tls = crate::tls::Tls::load(&config).unwrap();
     let app = Arc::new(App {
         config,
         hub,
@@ -78,6 +79,7 @@ async fn start_with(config: Config, limits: Limits) -> Server {
         device: device.clone(),
         recorder,
         onvif: crate::onvif::Onvif::new(),
+        tls,
         logins: Default::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -614,6 +616,7 @@ async fn onvif_needs_no_http_login() {
         device: s.device.clone(),
         recorder: s.app.recorder.clone(),
         onvif: crate::onvif::Onvif::new(),
+        tls: None,
         logins: Default::default(),
     });
     // Without discovery, which would need the fixed UDP port.
@@ -641,4 +644,239 @@ async fn onvif_needs_no_http_login() {
     assert_eq!(s.status("POST /onvif/device_service", "Origin: http://evil.example\r\n").await, 403);
     assert_eq!(s.status("POST /onvif/device_service", "Content-Length: 70000\r\n").await, 413);
     assert_eq!(s.status("POST /onvif/device_service", "Content-Length: 10\r\n").await, 408);
+}
+
+#[cfg(feature = "tls")]
+mod encrypted {
+    use super::*;
+    use crate::tls::{ITERATIONS, Tls};
+    use ring::{digest, hmac, pbkdf2};
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{DigitallySignedStruct, SignatureScheme};
+    use tokio_rustls::{TlsConnector, client::TlsStream};
+
+    /// Accepts any certificate, like a client that looks at it afterwards.
+    #[derive(Debug)]
+    struct Anyone;
+    impl ServerCertVerifier for Anyone {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+        }
+    }
+
+    async fn connect(addr: SocketAddr) -> TlsStream<TcpStream> {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Anyone))
+            .with_no_client_auth();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let name = ServerName::try_from("camera").unwrap();
+        TlsConnector::from(Arc::new(config)).connect(name, tcp).await.unwrap()
+    }
+
+    async fn ask(addr: SocketAddr, request: &str) -> (u16, String, Vec<u8>) {
+        let mut s = connect(addr).await;
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut all = Vec::new();
+        // A missing goodbye is an error here, but the answer is complete.
+        let _ = timeout(Duration::from_secs(60), s.read_to_end(&mut all)).await.expect("no answer");
+        split(&all)
+    }
+
+    fn get(path: &str, extra: &str) -> String {
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{extra}\r\n")
+    }
+
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let d = std::env::temp_dir().join(format!("ipcam-tls-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            Self(d)
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn config(dir: &Dir, only: bool) -> Config {
+        Config {
+            username: "admin".into(),
+            password: "s3cret".into(),
+            tls_dir: Some(dir.0.clone()),
+            tls_only: only,
+            ..Config::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn one_port_serves_both() {
+        let dir = Dir::new("both");
+        let s = start_with(config(&dir, false), Limits::default()).await;
+        assert_eq!(ask(s.addr, &get("/status.json", AUTH)).await.0, 200);
+        assert_eq!(ask(s.addr, &get("/status.json", "")).await.0, 401);
+        assert_eq!(s.status("GET /status.json", AUTH).await, 200);
+        // Only over an encrypted connection does it mean anything.
+        assert_eq!(s.status("GET /identity?nonce=00", AUTH).await, 404);
+
+        let mut c = connect(s.addr).await;
+        // In two parts, so that telling the protocols apart has to wait.
+        c.write_all(b"OPTIONS rt").await.unwrap();
+        c.flush().await.unwrap();
+        sleep(Duration::from_millis(50)).await;
+        c.write_all(b"sp://camera/ RTSP/1.0\r\nCSeq: 1\r\n\r\n").await.unwrap();
+        let mut buf = [0; 64];
+        let n = c.read(&mut buf).await.unwrap();
+        assert!(buf[..n].starts_with(b"RTSP/1.0 200"));
+    }
+
+    #[tokio::test]
+    async fn encrypted_only_refuses_the_rest() {
+        let dir = Dir::new("only");
+        let mut config = config(&dir, true);
+        config.onvif = true;
+        assert!(!config.onvif_enabled());
+        let s = start_with(config, Limits::default()).await;
+        assert_eq!(ask(s.addr, &get("/status.json", AUTH)).await.0, 200);
+        for path in ["/status.json", "/", "/video", "/shot.jpg"] {
+            let (status, _, body) = s.ask(&format!("GET {path}"), AUTH).await;
+            assert_eq!(status, 403, "{path}");
+            assert!(body.starts_with(b"This camera accepts encrypted"));
+        }
+        let mut c = s.open(b"DESCRIBE rtsp://camera/h264_none.sdp RTSP/1.0\r\nCSeq: 1\r\n\r\n").await;
+        let mut all = Vec::new();
+        let _ = timeout(Duration::from_secs(5), c.read_to_end(&mut all)).await.expect("still open");
+        assert!(all.is_empty());
+    }
+
+    /// Media over UDP would leave the encrypted connection.
+    #[tokio::test]
+    async fn no_udp_from_an_encrypted_connection() {
+        let dir = Dir::new("udp");
+        let s = start_with(config(&dir, false), Limits::default()).await;
+        s.app.hub.set_h264_params(crate::media::H264Params {
+            sps: vec![0x67, 0x42, 0xc0, 0x1e, 1].into(),
+            pps: vec![0x68, 1].into(),
+            width: 64,
+            height: 64,
+        });
+        let base = "rtsp://camera/h264_none.sdp";
+        for (transport, want) in [
+            ("RTP/AVP;unicast;client_port=5000-5001", "RTSP/1.0 461"),
+            ("RTP/AVP/TCP;unicast;interleaved=0-1", "RTSP/1.0 200"),
+        ] {
+            let mut c = connect(s.addr).await;
+            let mut buf = [0; 4096];
+            let mut answers = Vec::new();
+            for (method, url, extra) in [
+                ("DESCRIBE", base.to_owned(), String::new()),
+                ("SETUP", format!("{base}/trackID=0"), format!("Transport: {transport}\r\n")),
+            ] {
+                let r = format!("{method} {url} RTSP/1.0\r\nCSeq: 1\r\n{AUTH}{extra}\r\n");
+                c.write_all(r.as_bytes()).await.unwrap();
+                let n = timeout(Duration::from_secs(8), c.read(&mut buf)).await.unwrap().unwrap();
+                answers.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            }
+            assert!(answers[0].starts_with("RTSP/1.0 200"), "{answers:?}");
+            assert!(answers[1].starts_with(want), "{answers:?}");
+        }
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// What a client does, with nothing taken from the server's own code.
+    fn proves(answer: &serde_json::Value, login: &str, nonce: &[u8], cert: &[u8]) -> bool {
+        assert_eq!(answer["iterations"], ITERATIONS);
+        let mut key = [0; 32];
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            ITERATIONS.try_into().unwrap(),
+            &unhex(answer["salt"].as_str().unwrap()),
+            login.as_bytes(),
+            &mut key,
+        );
+        let mut said = b"open-ipcam identity v1\0".to_vec();
+        said.extend_from_slice(nonce);
+        said.extend_from_slice(digest::digest(&digest::SHA256, cert).as_ref());
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &key);
+        hmac::verify(&key, &said, &unhex(answer["proof"].as_str().unwrap())).is_ok()
+    }
+
+    #[tokio::test]
+    async fn the_password_vouches_for_the_certificate() {
+        let (real, middle) = (Dir::new("real"), Dir::new("middle"));
+        let s = start_with(config(&real, true), Limits::default()).await;
+        let nonce = [0xA5; 32];
+        let cert = connect(s.addr).await.get_ref().1.peer_certificates().unwrap()[0].to_vec();
+        // No login needed or wanted at this point.
+        let (status, _, body) = ask(s.addr, &get(&format!("/identity?nonce={}", "a5".repeat(32)), "")).await;
+        assert_eq!(status, 200);
+        let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(proves(&answer, "admin:s3cret", &nonce, &cert));
+        assert!(!proves(&answer, "admin:other", &nonce, &cert));
+        assert!(!proves(&answer, "admin:s3cret", &[0; 32], &cert), "an old answer must not do");
+
+        // Someone in between passes the question on, but has another certificate.
+        let other = start_with(config(&middle, true), Limits::default()).await;
+        let theirs = connect(other.addr).await.get_ref().1.peer_certificates().unwrap()[0].to_vec();
+        assert_ne!(cert, theirs);
+        assert!(!proves(&answer, "admin:s3cret", &nonce, &theirs));
+
+        for bad in ["", "?nonce=", "?nonce=zz", &format!("?nonce={}", "é".repeat(32))] {
+            assert_eq!(ask(s.addr, &get(&format!("/identity{bad}"), "")).await.0, 400, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_certificate_stays() {
+        let dir = Dir::new("stays");
+        let c = config(&dir, true);
+        let first = Tls::load(&c).unwrap().unwrap().fingerprint();
+        assert_eq!(first.len(), 95);
+        assert_eq!(Tls::load(&c).unwrap().unwrap().fingerprint(), first);
+        let file = dir.0.join("identity.pem");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // Not replaced silently: it may be one the user put there.
+        std::fs::write(&file, "nonsense").unwrap();
+        assert!(Tls::load(&c).is_err());
+    }
 }

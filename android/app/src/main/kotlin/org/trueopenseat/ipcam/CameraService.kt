@@ -194,7 +194,7 @@ class CameraService : Service() {
         if (!active) {
             val settings = prefs.load()
             val recordings = getExternalFilesDir("recordings")?.path
-            val error = NativeBridge.start(settings.toConfigJson(recordings), callback)
+            val error = NativeBridge.start(settings.toConfigJson(recordings, noBackupFilesDir.resolve("tls").path), callback)
             if (error != "") {
                 Live.serverError = error ?: "internal error"
                 Log.e(TAG, "server: $error")
@@ -205,6 +205,7 @@ class CameraService : Service() {
             active = true
             serverFailures = 0
             Live.serverError = null
+            Live.fingerprint = runCatching { JSONObject(NativeBridge.status()!!).getString("fingerprint") }.getOrNull()
             codecs.publish()
             NativeBridge.declareSetting("quality", "75", "")
             for (key in Prefs.KEPT) prefs.control(key)?.let { NativeBridge.setSetting(key, it) }

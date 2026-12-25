@@ -12,6 +12,8 @@ data class Settings(
     val deviceId: String,
     val microphone: Boolean = false,
     val onvif: Boolean = true,
+    /** Refuse everything unencrypted; ONVIF is then off too. */
+    val tlsOnly: Boolean = false,
     val height: Int = 720,
     val fps: Int = 15,
     /** Extra clockwise turn on top of the automatic orientation. */
@@ -32,13 +34,15 @@ data class Settings(
     }
 
     /** The `Config` of crates/core. */
-    fun toConfigJson(recordingsDir: String?): String = JSONObject()
+    fun toConfigJson(recordingsDir: String?, tlsDir: String): String = JSONObject()
         .put("name", name)
         .put("port", port)
         .put("username", username)
         .put("password", password)
         .put("device_id", deviceId)
         .put("onvif", onvif)
+        .put("tls_dir", tlsDir)
+        .put("tls_only", tlsOnly)
         .put("record_on_motion", recordOnMotion && recordingsDir != null)
         .apply { if (recordingsDir != null) put("recordings_dir", recordingsDir) }
         .toString()

@@ -91,6 +91,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         device: Arc::new(Fake),
         recorder,
         onvif: Onvif::new(),
+        tls: None,
         logins: Default::default(),
     };
     let (_stop, shutdown) = tokio::sync::watch::channel(false);

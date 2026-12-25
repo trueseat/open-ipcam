@@ -25,6 +25,11 @@ pub struct Config {
     pub max_clients: usize,
     /// ONVIF services under `/onvif/` on the same port, and discovery on UDP 3702.
     pub onvif: bool,
+    /// Where the certificate for encrypted connections is kept; made on first use.
+    /// `None`: no encryption.
+    pub tls_dir: Option<PathBuf>,
+    /// Refuse everything that is not encrypted, which includes ONVIF.
+    pub tls_only: bool,
     /// Stable device identity (a UUID); front ends generate it once and keep it.
     pub device_id: String,
 }
@@ -43,6 +48,8 @@ impl Default for Config {
             record_on_motion: false,
             max_clients: 32,
             onvif: true,
+            tls_dir: None,
+            tls_only: false,
             device_id: String::new(),
         }
     }
@@ -51,6 +58,10 @@ impl Default for Config {
 impl Config {
     pub fn auth_enabled(&self) -> bool {
         !(self.username.is_empty() && self.password.is_empty())
+    }
+    /// Home Assistant's ONVIF does not check certificates and leaves the video open.
+    pub fn onvif_enabled(&self) -> bool {
+        self.onvif && !self.tls_only
     }
     pub fn validate(&self) -> Result<(), String> {
         if self.auth_enabled() && (self.username.is_empty() || self.password.is_empty()) {
@@ -64,6 +75,9 @@ impl Config {
         };
         if let Some(bad) = self.allowed_hosts.iter().find(|h| !is_name(h)) {
             return Err(format!("allowed_hosts needs plain host names, without port or path: {bad:?}"));
+        }
+        if self.tls_only && self.tls_dir.is_none() {
+            return Err("tls_only needs tls_dir".into());
         }
         if self.max_clients == 0 {
             return Err("max_clients must be at least 1".into());

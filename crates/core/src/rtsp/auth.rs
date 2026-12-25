@@ -329,6 +329,7 @@ mod tests {
                 device: Arc::new(NoControls),
                 recorder,
                 onvif: Onvif::new(),
+                tls: None,
                 logins: Default::default(),
             };
             let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();

@@ -3,6 +3,7 @@ use bytes::Bytes;
 use ipcam_core::media::{AacFrame, AudioFormat, H264Frame, H264Params, JpegFrame, PcmChunk, YuvImage};
 use ipcam_core::motion::MotionDetector;
 use ipcam_core::server::{self, App};
+use ipcam_core::tls::Tls;
 use ipcam_core::{Command, Config, Demand, Device, Hub, State, audio, onvif, record::Recorder, video};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -140,6 +141,7 @@ impl Bridge {
         let config: Config =
             serde_json::from_str(config_json).map_err(|e| format!("bad configuration: {e}"))?;
         config.validate()?;
+        let tls = Tls::load(&config)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("ipcam-net")
@@ -165,6 +167,7 @@ impl Bridge {
             device: Arc::new(FrontDevice(front.clone())),
             recorder,
             onvif: onvif::Onvif::new(),
+            tls,
             logins: Default::default(),
         });
         let (shutdown, stopped) = watch::channel(false);
@@ -174,7 +177,7 @@ impl Bridge {
         runtime.spawn(watch_demand(app.hub.demand(), front));
         runtime.spawn(watch_pictures(motion.clone(), app.state.clone()));
         runtime.spawn(run_server(app.clone(), listener, addr, stopped.clone(), errors.clone()));
-        if app.config.onvif {
+        if app.config.onvif_enabled() {
             runtime.spawn(run_discovery(app.clone(), stopped, network_rx, errors.clone()));
         }
         Ok(Self {
@@ -345,6 +348,7 @@ impl Bridge {
             "audio": d.audio(),
             "recording": self.app.recorder.is_recording(),
             "errors": *lock(&self.errors),
+            "fingerprint": self.app.tls.as_ref().map(|t| t.fingerprint()),
         })
         .to_string()
     }

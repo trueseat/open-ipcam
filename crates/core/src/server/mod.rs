@@ -3,7 +3,9 @@ mod body;
 mod guard;
 pub use guard::{Brake, Login};
 mod http;
+mod net;
 mod slots;
+pub use net::Stream;
 #[cfg(test)]
 mod tests;
 
@@ -29,6 +31,8 @@ pub struct App {
     pub device: Arc<dyn Device>,
     pub recorder: Arc<Recorder>,
     pub onvif: crate::onvif::Onvif,
+    /// From [`crate::tls::Tls::load`].
+    pub tls: Option<crate::tls::Tls>,
     /// Start with `Default::default()`.
     pub logins: Brake,
 }
@@ -96,7 +100,7 @@ async fn serve_with(
     let rejecting = Arc::new(Semaphore::new(MAX_REJECTING));
     // Dropping the set, also when this future is dropped, ends every task in it.
     let mut tasks = JoinSet::new();
-    if app.config.onvif {
+    if app.config.onvif_enabled() {
         let (app, shutdown) = (app.clone(), shutdown.clone());
         tasks.spawn(async move {
             if let Err(e) = crate::onvif::discovery(app, shutdown).await {
@@ -164,24 +168,28 @@ async fn reject(mut stream: TcpStream) -> io::Result<()> {
 async fn connection(ctx: Arc<Ctx>, stream: TcpStream, peer: SocketAddr) -> io::Result<()> {
     let mut shutdown = ctx.shutdown.clone();
     let _ = stream.set_nodelay(true);
-    let rtsp = tokio::select! {
+    let opened = tokio::select! {
         _ = ended(&mut shutdown) => return Ok(()),
-        r = timeout(ctx.limits.head, is_rtsp(&stream)) => match r {
+        r = timeout(ctx.limits.head, open(&ctx.app, stream)) => match r {
             Ok(r) => r?,
             Err(_) => return Err(io::ErrorKind::TimedOut.into()),
         },
     };
+    let (mut stream, rtsp) = opened;
+    if ctx.app.config.tls_only && !stream.secure() {
+        return timeout(Duration::from_secs(1), refuse_plain(&mut stream, rtsp)).await?;
+    }
     if rtsp {
         return tokio::select! {
             _ = ended(&mut shutdown) => Ok(()),
             r = crate::rtsp::handle(ctx.app.clone(), stream, peer) => r,
         };
     }
-    let local = stream.local_addr()?;
+    let (local, secure) = (stream.local(), stream.secure());
     let (head, stall, grace) = (ctx.limits.head, ctx.limits.stall, ctx.limits.grace);
     let service = hyper::service::service_fn(move |req| {
         let ctx = ctx.clone();
-        async move { Ok::<_, std::convert::Infallible>(http::handle(&ctx, req, peer, local).await) }
+        async move { Ok::<_, std::convert::Infallible>(http::handle(&ctx, req, peer, local, secure).await) }
     });
     let mut conn = std::pin::pin!(
         hyper::server::conn::http1::Builder::new()
@@ -200,29 +208,43 @@ async fn connection(ctx: Arc<Ctx>, stream: TcpStream, peer: SocketAddr) -> io::R
     done.map_err(io::Error::other)
 }
 
-/// Looks at the first request line without consuming it.
-async fn is_rtsp(stream: &TcpStream) -> io::Result<bool> {
-    let mut buf = [0; SNIFF_BYTES];
-    loop {
-        let n = stream.peek(&mut buf).await?;
-        if n == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        if let Some(rtsp) = sniff(&buf[..n]) {
-            return Ok(rtsp);
-        }
-        if n == buf.len() {
-            return Ok(false);
-        }
-        // peek() returns the same bytes at once, so waiting for more means polling.
-        sleep(Duration::from_millis(10)).await;
+/// Encrypted or not, HTTP or RTSP? One port serves all four.
+async fn open(app: &App, stream: TcpStream) -> io::Result<(Stream, bool)> {
+    /// The first byte of every TLS connection, and of nothing that is HTTP or RTSP.
+    const TLS_HANDSHAKE: u8 = 0x16;
+    let mut first = [0];
+    if stream.peek(&mut first).await? == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
     }
+    let mut stream = match &app.tls {
+        #[cfg(feature = "tls")]
+        Some(tls) if first[0] == TLS_HANDSHAKE => Stream::accept(stream, tls).await?,
+        _ if first[0] == TLS_HANDSHAKE => return Err(io::Error::other("no encryption here")),
+        _ => Stream::plain(stream)?,
+    };
+    loop {
+        let seen = stream.look(SNIFF_BYTES).await?;
+        let full = seen.len() >= SNIFF_BYTES;
+        if let Some(rtsp) = sniff(seen).or(full.then_some(false)) {
+            return Ok((stream, rtsp));
+        }
+    }
+}
+
+async fn refuse_plain(stream: &mut Stream, rtsp: bool) -> io::Result<()> {
+    if !rtsp {
+        const TEXT: &str = "This camera accepts encrypted connections only: https://\n";
+        let head =
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: ";
+        stream.write_all(format!("{head}{}\r\n\r\n{TEXT}", TEXT.len()).as_bytes()).await?;
+    }
+    stream.shutdown().await
 }
 
 /// `None` = more input needed.
 fn sniff(data: &[u8]) -> Option<bool> {
     if !data[0].is_ascii_uppercase() {
-        return Some(false); // garbage or TLS: let the HTTP parser refuse it
+        return Some(false); // garbage: let the HTTP parser refuse it
     }
     let (line, complete) = match data.iter().position(|b| *b == b'\n') {
         Some(end) => (data[..end].trim_ascii_end(), true),
@@ -238,7 +260,7 @@ fn sniff(data: &[u8]) -> Option<bool> {
 
 /// Fails writes once the client has taken nothing for `stall`.
 struct StallGuard {
-    stream: TcpStream,
+    stream: Stream,
     stall: Duration,
     timer: Option<Pin<Box<Sleep>>>,
 }
@@ -284,7 +306,10 @@ impl AsyncWrite for StallGuard {
         self.stream.is_write_vectored()
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
+        let r = Pin::new(&mut self.stream).poll_flush(cx);
+        // Encrypted data waits in our own buffer. TCP is always "flushed", which must
+        // not count as progress.
+        if self.stream.secure() { self.watch(cx, r) } else { r }
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(cx)

@@ -4,7 +4,7 @@
 //! the hub and writes both to the client. A client too slow to keep up makes
 //! that task fall behind the hub, which then drops media for this client only.
 //! A connection has at most one session, and the session ends with it.
-use crate::server::{App, Login};
+use crate::server::{App, Login, Stream};
 use crate::state::Command;
 use bytes::Bytes;
 use media::{Audio, Media, Unit, Video};
@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::{Instant, interval, sleep, sleep_until, timeout};
 
@@ -39,10 +39,9 @@ const AUDIO: usize = 1;
 /// 20 ms of G.711.
 const G711_PACKET: usize = 160;
 
-/// Handles one RTSP connection. No bytes have been consumed from `stream`.
-pub async fn handle(app: Arc<App>, stream: TcpStream, peer: SocketAddr) -> io::Result<()> {
-    let _ = stream.set_nodelay(true);
-    let local = stream.local_addr()?;
+/// Handles one RTSP connection.
+pub async fn handle(app: Arc<App>, stream: Stream, peer: SocketAddr) -> io::Result<()> {
+    let local = stream.local();
     let mut conn = Conn {
         app,
         stream,
@@ -107,7 +106,7 @@ impl ClockMap {
 
 struct Conn {
     app: Arc<App>,
-    stream: TcpStream,
+    stream: Stream,
     peer: SocketAddr,
     local: SocketAddr,
     parser: Parser,
@@ -441,6 +440,8 @@ impl Conn {
                     .unwrap_or((6, 7));
                 (Link::Tcp(a, b), format!("RTP/AVP/TCP;unicast;interleaved={a}-{b};ssrc={:08X}", rtp.ssrc))
             }
+            // Would go over the network unencrypted.
+            Transport::Udp(..) if self.stream.secure() => return Reply::new(461),
             Transport::Udp(a, b) => match self.udp_pair(a, b).await {
                 Ok((sockets, port)) => {
                     let ssrc = rtp.ssrc;
@@ -652,7 +653,7 @@ fn pcm(
 
 impl Track {
     /// Sends an optional RTCP packet, then RTP packets.
-    async fn send(&self, stream: &mut TcpStream, rtcp: Option<&[u8]>, packets: &[Vec<u8>]) -> io::Result<()> {
+    async fn send(&self, stream: &mut Stream, rtcp: Option<&[u8]>, packets: &[Vec<u8>]) -> io::Result<()> {
         match &self.link {
             Link::Tcp(rtp_channel, rtcp_channel) => {
                 let mut buf = Vec::with_capacity(packets.iter().map(|p| p.len() + 4).sum::<usize>() + 100);
@@ -700,6 +701,11 @@ async fn rtcp_input(track: &Option<Track>) {
     }
 }
 
-async fn write(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
-    timeout(WRITE_TIMEOUT, stream.write_all(data)).await?
+async fn write(stream: &mut Stream, data: &[u8]) -> io::Result<()> {
+    let all = async {
+        stream.write_all(data).await?;
+        // Encrypted data may wait in a buffer of ours.
+        stream.flush().await
+    };
+    timeout(WRITE_TIMEOUT, all).await?
 }

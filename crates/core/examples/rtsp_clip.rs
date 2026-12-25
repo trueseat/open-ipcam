@@ -44,6 +44,7 @@ async fn main() -> std::io::Result<()> {
         device: Arc::new(NoControls),
         recorder,
         onvif: Onvif::new(),
+        tls: None,
         logins: Default::default(),
     });
     let (_running, shutdown) = tokio::sync::watch::channel(false);

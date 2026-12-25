@@ -14,6 +14,8 @@ object Live {
 
     @Volatile var service = Service.STOPPED
     @Volatile var serverError: String? = null
+    /** Of the certificate for encrypted connections. */
+    @Volatile var fingerprint: String? = null
     @Volatile var engine: CameraEngine? = null
 
     /** Of the current engine: one that is being closed no longer counts. */

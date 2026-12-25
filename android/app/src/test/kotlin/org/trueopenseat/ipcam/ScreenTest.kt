@@ -111,6 +111,21 @@ class ScreenTest {
     }
 
     @Test
+    fun encryptedOnlyLeavesOneWayIn() {
+        val a = open()
+        val others = listOf(R.id.ha_ipwebcam, R.id.copy_ipwebcam, R.id.ha_onvif, R.id.copy_onvif)
+        assertTrue((others + R.id.ha_own).all { a.shown(it) })
+        a.click(R.id.edit)
+        a.click(R.id.more)
+        a.click(R.id.tls_only)
+        assertFalse(a.findViewById<View>(R.id.onvif).isEnabled)
+        a.click(R.id.start)
+        assertTrue(prefs.load().tlsOnly)
+        assertTrue(a.shown(R.id.ha_own))
+        assertTrue(others.none { a.shown(it) })
+    }
+
+    @Test
     fun oneCameraNeedsNoChoice() {
         addCamera("0", CameraMetadata.LENS_FACING_FRONT)
         val a = open()

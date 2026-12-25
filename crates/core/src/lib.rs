@@ -14,6 +14,7 @@ pub mod record;
 pub mod rtsp;
 pub mod server;
 pub mod state;
+pub mod tls;
 pub mod video;
 
 pub use config::Config;

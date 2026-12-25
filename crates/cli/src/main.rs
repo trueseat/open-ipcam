@@ -13,7 +13,7 @@ mod pipeline;
 mod settings;
 mod source;
 
-use ipcam_core::{Hub, State, record::Recorder, server::App};
+use ipcam_core::{Hub, State, record::Recorder, server::App, tls::Tls};
 use lexopt::prelude::*;
 use settings::Settings;
 use std::{
@@ -252,6 +252,10 @@ fn run(args: &Args) -> Result<(), String> {
 }
 
 async fn serve(s: Settings) -> Result<(), String> {
+    let tls = Tls::load(&s.server)?;
+    if let Some(t) = &tls {
+        tracing::info!("certificate SHA-256: {}", t.fingerprint());
+    }
     let addr = format!("{}:{}", s.server.bind, s.server.port);
     let listener = TcpListener::bind(&addr).await.map_err(|e| format!("address {addr}: {e}"))?;
     let (hub, state) = (Arc::new(Hub::new()), Arc::new(State::default()));
@@ -273,6 +277,7 @@ async fn serve(s: Settings) -> Result<(), String> {
         device: controls,
         recorder: recorder.clone(),
         onvif: ipcam_core::onvif::Onvif::new(),
+        tls,
         logins: Default::default(),
     });
 

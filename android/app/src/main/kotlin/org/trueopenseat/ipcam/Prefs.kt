@@ -40,6 +40,7 @@ class Prefs(context: Context) {
             deviceId = p.getString("device_id", null).orEmpty(),
             microphone = p.getBoolean("microphone", false),
             onvif = p.getBoolean("onvif", true),
+            tlsOnly = p.getBoolean("tls_only", false),
             height = p.getInt("height", 720),
             fps = p.getInt("fps", 15),
             rotation = p.getInt("rotation", 0),
@@ -58,6 +59,7 @@ class Prefs(context: Context) {
             .putString("device_id", s.deviceId)
             .putBoolean("microphone", s.microphone)
             .putBoolean("onvif", s.onvif)
+            .putBoolean("tls_only", s.tlsOnly)
             .putInt("height", s.height)
             .putInt("fps", s.fps)
             .putInt("rotation", s.rotation)

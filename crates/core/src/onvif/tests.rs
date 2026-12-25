@@ -29,6 +29,7 @@ fn app(password: &str) -> App {
         device: Arc::new(NoDevice),
         recorder,
         onvif: Onvif::new(),
+        tls: None,
         logins: Default::default(),
     }
 }

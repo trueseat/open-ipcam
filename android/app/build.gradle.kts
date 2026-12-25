@@ -18,8 +18,8 @@ android {
         applicationId = "org.trueopenseat.ipcam"
         minSdk = minApi
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 5
+        versionName = "0.2.0"
     }
 
     // Signing data comes from the environment only; without it the APK is unsigned.

@@ -32,6 +32,8 @@
     <string name="rotation_auto">Automatic</string>
     <string name="rotation_extra">%1$d° clockwise</string>
     <string name="onvif">ONVIF (automatic discovery)</string>
+    <string name="tls_only">Encrypted connections only</string>
+    <string name="tls_only_explain">For the “Open IPCam” integration of Home Assistant, which checks that it talks to this camera and to nobody in between. ONVIF and “Android IP Webcam” cannot do that and stop working.</string>
     <string name="record_on_motion">Record while something moves</string>
     <string name="start">Start camera</string>
     <string name="save">Save and restart camera</string>
@@ -61,6 +63,7 @@
         <item quantity="other">Camera ready, %1$d viewers</item>
     </plurals>
     <string name="address">Address: %1$s</string>
+    <string name="fingerprint">Certificate (SHA-256), to compare with what a browser shows: %1$s</string>
     <string name="no_address">No network address. Connect to Wi-Fi.</string>
     <string name="hint_battery">Battery saving is on for this app, so Android may stop the camera.</string>
     <string name="hint_camera">The camera permission is missing. Allow it below.</string>
@@ -73,6 +76,7 @@
 
     <string name="ha_title">Add to Home Assistant</string>
     <string name="ha_intro">In Home Assistant open Settings → Devices &amp; services → Add integration, and choose one of these. Give this device a fixed address in your router, so that the camera is still found later.</string>
+    <string name="ha_own">Search for “Open IPCam”: encrypted, with video, motion and switches. Install it first through HACS from github.com/trueseat/open-ipcam.\n\nHost: %1$s\nPort: %2$d\nUsername: %3$s\nPassword: %4$s</string>
     <string name="ha_ipwebcam">Search for “Android IP Webcam”: picture, sensors and switches.\n\nHost: %1$s\nPort: %2$d\nUsername: %3$s\nPassword: %4$s</string>
     <string name="ha_onvif">Search for “ONVIF”: H.264 video and motion events.\n\nHost: %1$s\nPort: %2$d\nUsername: %3$s\nPassword: %4$s</string>
     <string name="copy">Copy</string>

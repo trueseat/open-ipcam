@@ -97,7 +97,7 @@ class LogicTest {
     private val settings = Settings("Hall \"A\"", 8080, "admin", "p\\w\"1é", "id-1")
 
     @Test fun configJson() {
-        val j = JSONObject(settings.copy(recordOnMotion = true).toConfigJson("/x/rec"))
+        val j = JSONObject(settings.copy(recordOnMotion = true).toConfigJson("/x/rec", "/x/tls"))
         assertEquals("Hall \"A\"", j.getString("name"))
         assertEquals("p\\w\"1é", j.getString("password"))
         assertEquals("/x/rec", j.getString("recordings_dir"))
@@ -105,9 +105,10 @@ class LogicTest {
         // Core rejects unknown keys, so this list must match its Config.
         val known = setOf(
             "name", "port", "username", "password", "device_id", "onvif", "record_on_motion", "recordings_dir",
+            "tls_dir", "tls_only",
         )
         assertEquals(known, j.keys().asSequence().toSet())
-        val none = JSONObject(settings.copy(recordOnMotion = true).toConfigJson(null))
+        val none = JSONObject(settings.copy(recordOnMotion = true).toConfigJson(null, "/x/tls"))
         assertTrue(!none.has("recordings_dir") && !none.getBoolean("record_on_motion"))
     }
 

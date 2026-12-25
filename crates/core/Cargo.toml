@@ -7,7 +7,16 @@ license.workspace = true
 repository.workspace = true
 description = "Camera server core: HTTP, RTSP, motion detection and recording"
 
+[features]
+# Encrypted connections. Not in router builds: ring needs a C compiler for each
+# target and adds to the size.
+tls = ["dep:rcgen", "dep:ring", "dep:rustls", "dep:tokio-rustls"]
+
 [dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"], optional = true }
+ring = { version = "0.17", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

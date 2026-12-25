@@ -27,9 +27,10 @@ pub async fn handle(
     req: Request<Incoming>,
     peer: SocketAddr,
     local: SocketAddr,
+    secure: bool,
 ) -> Response<Body> {
     let (method, path) = (req.method().clone(), req.uri().path().to_owned());
-    let mut r = route(ctx, req, peer, local).await;
+    let mut r = route(ctx, req, peer, local, secure).await;
     tracing::debug!(%peer, %method, path, status = r.status().as_u16(), "http");
     // Asking again and again without a password must not keep a connection. ONVIF
     // clients rightly start with a question that needs none; that one succeeds.
@@ -42,7 +43,13 @@ pub async fn handle(
     r
 }
 
-async fn route(ctx: &Arc<Ctx>, req: Request<Incoming>, peer: SocketAddr, local: SocketAddr) -> Reply {
+async fn route(
+    ctx: &Arc<Ctx>,
+    req: Request<Incoming>,
+    peer: SocketAddr,
+    local: SocketAddr,
+    secure: bool,
+) -> Reply {
     let app = &ctx.app;
     let headers = req.headers();
     let host = match headers.get(header::HOST).map(|h| h.to_str()) {
@@ -56,11 +63,14 @@ async fn route(ctx: &Arc<Ctx>, req: Request<Incoming>, peer: SocketAddr, local: 
             "This camera has no password, so it answers only to its IP address, local names and allowed_hosts.",
         );
     }
+    if secure && req.uri().path() == "/identity" {
+        return identity(app, req.uri().query().unwrap_or_default()).await;
+    }
     let login = app.logins.login(&app.config, peer.ip(), headers);
     let path = req.uri().path();
 
     if path.starts_with("/onvif/") {
-        if !app.config.onvif {
+        if !app.config.onvif_enabled() {
             return fail(StatusCode::NOT_FOUND, "ONVIF is turned off");
         }
         if req.method() != Method::POST {
@@ -237,7 +247,7 @@ fn page(app: &App) -> Reply {
     let html = PAGE
         .replace("{{nonce}}", &nonce)
         .replace("{{auth}}", flag(app.config.auth_enabled()))
-        .replace("{{onvif}}", flag(app.config.onvif))
+        .replace("{{onvif}}", flag(app.config.onvif_enabled()))
         .replace("{{recordings}}", flag(app.config.recordings_dir.is_some()));
     let mut r = reply(StatusCode::OK, "text/html; charset=utf-8", html);
     let csp = format!(
@@ -247,6 +257,37 @@ fn page(app: &App) -> Reply {
     set(&mut r, header::CONTENT_SECURITY_POLICY, &csp);
     set(&mut r, header::REFERRER_POLICY, "same-origin");
     r
+}
+
+/// Before a login, since its answer decides whether the client may send one.
+async fn identity(app: &Arc<App>, q: &str) -> Reply {
+    #[cfg(feature = "tls")]
+    if let Some(tls) = app.tls.clone() {
+        let Some(nonce) = query(q, "nonce").and_then(|n| bytes32(&n)) else {
+            return fail(StatusCode::BAD_REQUEST, "nonce must be 64 hexadecimal digits");
+        };
+        return match tokio::task::spawn_blocking(move || tls.proof(&nonce)).await {
+            Ok(Some(p)) => json_reply(&json!({
+                "salt": p.salt, "iterations": crate::tls::ITERATIONS, "proof": p.proof,
+            })),
+            Ok(None) => fail(StatusCode::NOT_FOUND, "this camera has no password"),
+            Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+        };
+    }
+    let _ = (app, q);
+    fail(StatusCode::NOT_FOUND, "not found")
+}
+
+#[cfg(feature = "tls")]
+fn bytes32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0; 32];
+    for (o, pair) in out.iter_mut().zip(hex.as_bytes().chunks(2)) {
+        *o = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
 }
 
 async fn shot(ctx: &Ctx) -> Reply {
@@ -289,6 +330,7 @@ fn status(app: &App, show_avail: bool) -> serde_json::Value {
     };
     let mut v = json!({
         "name": app.config.name,
+        "device_id": app.config.device_id,
         "video_connections": demand.video(),
         "audio_connections": demand.audio(),
         "video_size": format!("{w}x{h}"),
