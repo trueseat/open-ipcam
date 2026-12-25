@@ -39,7 +39,7 @@
     },
     "error": {
       "cannot_connect": "No camera answers at this address.",
-      "not_encrypted": "This camera does not offer encryption. It needs Open IPCam 0.2.0 or later; on a PC, tls_dir must be set.",
+      "not_encrypted": "The camera does not accept an encrypted connection. It needs Open IPCam 0.2.0 or later (on a PC with tls_dir set). If it has just started, try again in a moment.",
       "no_password": "This camera has no password. Set one there first; without it, the camera cannot prove that it is the right one.",
       "not_proven": "The camera does not know this username and password. Check both. If they are right, someone may be between Home Assistant and the camera."
     },

@@ -87,6 +87,11 @@ pub async fn serve(
     listener: TcpListener,
     shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
+    #[cfg(feature = "tls")]
+    if let Some(tls) = app.tls.clone() {
+        // On a thread of its own, since nothing waits for it, not even the end.
+        let _ = std::thread::Builder::new().name("identity".into()).spawn(move || tls.prepare());
+    }
     serve_with(app, listener, shutdown, Limits::default()).await
 }
 

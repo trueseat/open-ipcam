@@ -21,6 +21,8 @@ import aiohttp
 ITERATIONS = 600_000
 LABEL = b"open-ipcam identity v1\0"
 TIMEOUT = aiohttp.ClientTimeout(total=10)
+# An old tablet that has just started needs a while to work out its proof.
+PROOF_TIMEOUT = aiohttp.ClientTimeout(total=60)
 MAX_ANSWER = 64 * 1024
 CHUNK = 64 * 1024
 
@@ -127,7 +129,7 @@ class Client:
 
     async def _read(self, path: str, *, login: bool = True, limit: int = MAX_ANSWER) -> tuple[int, bytes]:
         try:
-            async with self.get(path, login=login, timeout=TIMEOUT) as r:
+            async with self.get(path, login=login, timeout=TIMEOUT if login else PROOF_TIMEOUT) as r:
                 if login and r.status == 401:
                     raise WrongPassword
                 body = bytearray()

@@ -53,7 +53,7 @@ mod with_tls {
         /// `user:password`; `None` without one.
         login: Option<String>,
         salt: [u8; 16],
-        /// Slow to derive, so only when first asked for.
+        /// Slow to derive, see [`Tls::prepare`].
         key: OnceLock<hmac::Key>,
     }
 
@@ -111,18 +111,26 @@ mod with_tls {
         /// it. Someone in the middle can pass on the question, but the answer names the
         /// real certificate and not theirs. `None` without a password.
         ///
-        /// Slow the first time; not for async tasks.
+        /// Slow the first time unless prepared; not for async tasks.
         pub fn proof(&self, nonce: &[u8; 32]) -> Option<Proof> {
-            let Inner { fingerprint, login, salt, key, .. } = &*self.0;
+            let tag = hmac::sign(self.key()?, &[LABEL, nonce, &self.0.fingerprint].concat());
+            Some(Proof { salt: hex(&self.0.salt), proof: hex(tag.as_ref()) })
+        }
+
+        /// The slow part of [`Tls::proof`], which can take seconds on an old tablet.
+        pub fn prepare(&self) {
+            self.key();
+        }
+
+        fn key(&self) -> Option<&hmac::Key> {
+            let Inner { login, salt, key, .. } = &*self.0;
             let login = login.as_ref()?;
-            let key = key.get_or_init(|| {
+            Some(key.get_or_init(|| {
                 let mut k = [0; 32];
                 let rounds = ITERATIONS.try_into().expect("not zero");
                 pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, rounds, salt, login.as_bytes(), &mut k);
                 hmac::Key::new(hmac::HMAC_SHA256, &k)
-            });
-            let tag = hmac::sign(key, &[LABEL, nonce, fingerprint].concat());
-            Some(Proof { salt: hex(salt), proof: hex(tag.as_ref()) })
+            }))
         }
     }
 
