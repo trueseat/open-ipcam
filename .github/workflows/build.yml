@@ -17,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
-      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - run: rustup toolchain install 1.97.0 --profile minimal -c rustfmt -c clippy && rustup default 1.97.0
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
@@ -29,7 +29,7 @@ jobs:
       - uses: actions/setup-java@v6
         with: { distribution: temurin, java-version: 21 }
       - run: |
-          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup toolchain install 1.97.0 --profile minimal && rustup default 1.97.0
           rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
       - run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;30.0.16248370" > /dev/null
       - run: ./gradlew assembleDebug lintDebug testDebugUnitTest
@@ -50,7 +50,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: rustup toolchain install 1.97.0 --profile minimal && rustup default 1.97.0
       - run: cargo build --locked --release -p open-ipcam
       - run: cargo test --locked --release -p open-ipcam
 
@@ -58,7 +58,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: rustup toolchain install 1.97.0 --profile minimal && rustup default 1.97.0
       - run: pip install --break-system-packages cargo-zigbuild ziglang
       - run: FEATURES=decode ./packaging/build-router.sh aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf x86_64-unknown-linux-musl
       - uses: actions/upload-artifact@v7

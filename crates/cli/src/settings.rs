@@ -162,6 +162,8 @@ max_clients = {max_clients}
 # Leave both empty to let anyone on the network watch.
 username = {username}
 password = {password}
+# Without a password, browsers and Home Assistant must use the IP address or a local
+# name. List any other host name here, such as allowed_hosts = ["cam.example.com"].
 
 # ONVIF services and discovery (UDP 3702), used by Home Assistant.
 onvif = {onvif}
